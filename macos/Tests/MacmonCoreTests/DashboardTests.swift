@@ -36,12 +36,38 @@ final class DashboardTests: XCTestCase {
   func testSwapRowOnlyWhenSwapIsConfigured() {
     let without = Sample.fixture(
       memory: .init(ramTotal: 64, ramUsage: 32, ramAvailable: 24, swapTotal: 0, swapUsage: 0))
-    XCTAssertEqual(Dashboard.memory(without).rows.map(\.id), ["memory-ram"])
+    XCTAssertEqual(Dashboard.memory(without).rows.map(\.id), ["memory-ram", "memory-available"])
 
     let with = Sample.fixture(
       memory: .init(ramTotal: 64, ramUsage: 32, ramAvailable: 24, swapTotal: 4, swapUsage: 1))
-    XCTAssertEqual(Dashboard.memory(with).rows.map(\.id), ["memory-ram", "memory-swap"])
-    XCTAssertEqual(Dashboard.memory(with).rows[1].fraction, 0.25)
+    XCTAssertEqual(Dashboard.memory(with).rows.map(\.id), ["memory-ram", "memory-available", "memory-swap"])
+    XCTAssertEqual(Dashboard.memory(with).rows[2].fraction, 0.25)
+  }
+
+  func testAvailabilityIsItsOwnRowRatherThanARemainder() {
+    // The two figures overlap: `ram_usage` counts inactive and speculative pages that
+    // `ram_available` counts too, so 40 used and 30 available on a 64 GB machine is consistent.
+    // Shown as one row with `30 free`, the pair read as a contradiction; as two rows it does not.
+    let gib: UInt64 = 1 << 30
+    let sample = Sample.fixture(
+      memory: .init(ramTotal: 64 * gib, ramUsage: 40 * gib, ramAvailable: 30 * gib, swapTotal: 0, swapUsage: 0))
+    let rows = Dashboard.memory(sample).rows
+
+    XCTAssertEqual(rows.map(\.label), ["Memory", "Available"])
+    XCTAssertEqual(rows[0].value, "40.0 / 64 GB")
+    XCTAssertEqual(rows[0].detail, "63%", "the figure the menu bar prints")
+    XCTAssertEqual(rows[0].fraction, 0.625)
+    XCTAssertEqual(rows[1].value, "30.0 GB")
+    XCTAssertEqual(rows[1].detail, "47%", "the figure the dot is judged on")
+    XCTAssertEqual(rows[1].fraction, 0.46875)
+  }
+
+  func testAvailabilityIsLeftOutWhenTheKernelDoesNotReportIt() {
+    let sample = Sample.fixture(
+      memory: .init(ramTotal: 64, ramUsage: 32, ramAvailable: 0, swapTotal: 0, swapUsage: 0))
+
+    XCTAssertEqual(Dashboard.memory(sample).rows.map(\.id), ["memory-ram"])
+    XCTAssertEqual(Dashboard.memory(sample).rows[0].detail, "50%")
   }
 
   // MARK: - Rows and bars
@@ -93,7 +119,7 @@ final class DashboardTests: XCTestCase {
   func testTierRowsAreIndentedUnderTheirPackage() {
     let cpu = Dashboard.cpu(Sample.fixture(cpuTiers: [Sample.tier("P", cores: 12)]))
     XCTAssertEqual(cpu?.rows.map(\.indented), [false, true], "the package row, then its tier")
-    XCTAssertEqual(Dashboard.memory(Sample.fixture()).rows.map(\.indented), [false])
+    XCTAssertEqual(Dashboard.memory(Sample.fixture()).rows.map(\.indented), [false, false])
   }
 
   func testAnUnknownTierLabelReadsAsAll() {

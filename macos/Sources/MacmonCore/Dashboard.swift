@@ -136,21 +136,35 @@ public struct Dashboard: Equatable {
     return DashboardSection(id: "power", title: "Power", rows: rows)
   }
 
-  /// Memory, and swap when the machine has any configured.
+  /// Memory, what the kernel can still hand out, and swap when the machine has any configured.
+  ///
+  /// Availability is its own row rather than a second figure on the memory row. `ram_usage` counts
+  /// `inactive` and `speculative` pages that `ram_available` counts too, so the two do not divide
+  /// the machine between them: printed side by side as `39.2 / 64 GB` and `37.0 free`, they read as
+  /// a contradiction, and the free figure implies less in use than the bar beside it.
   static func memory(_ sample: Sample) -> DashboardSection {
+    let memory = sample.memory
     var rows = [
       DashboardRow(
         id: "memory-ram", label: "Memory",
-        value: usage(sample.memory.ramUsage, of: sample.memory.ramTotal),
-        detail: sample.memory.ramAvailable > 0 ? available(sample.memory.ramAvailable) : nil,
-        fraction: clamped(sample.memory.ramFraction))
+        value: usage(memory.ramUsage, of: memory.ramTotal),
+        detail: percent(memory.ramFraction),
+        fraction: clamped(memory.ramFraction))
     ]
-    if sample.memory.swapTotal > 0 {
+    if memory.ramAvailable > 0 {
+      rows.append(
+        DashboardRow(
+          id: "memory-available", label: "Available",
+          value: gibibytes(memory.ramAvailable),
+          detail: percent(memory.availableFraction),
+          fraction: clamped(memory.availableFraction)))
+    }
+    if memory.swapTotal > 0 {
       rows.append(
         DashboardRow(
           id: "memory-swap", label: "Swap",
-          value: usage(sample.memory.swapUsage, of: sample.memory.swapTotal),
-          fraction: clamped(sample.memory.swapFraction)))
+          value: usage(memory.swapUsage, of: memory.swapTotal),
+          fraction: clamped(memory.swapFraction)))
     }
     return DashboardSection(id: "memory", title: "Memory", rows: rows)
   }
@@ -201,9 +215,9 @@ public struct Dashboard: Equatable {
     String(format: "%.1f °C", value)
   }
 
-  /// `9.6 free`: what the kernel can still hand out, the figure the dot is judged on.
-  static func available(_ bytes: UInt64) -> String {
-    String(format: "%.1f free", Double(bytes) / 1_073_741_824)
+  /// `36.6 GB`, one decimal.
+  static func gibibytes(_ bytes: UInt64) -> String {
+    String(format: "%.1f GB", Double(bytes) / 1_073_741_824)
   }
 
   /// `18.4 / 64 GB`.

@@ -28,7 +28,8 @@ click. It shows the same numbers the terminal UI shows, from the same sampler, s
 - **History** — the last minute of CPU and GPU usage as a chart, with a gap where the machine stopped
   reporting (sleep, a closed lid) rather than a line across it
 - **Power** — CPU, GPU, ANE, DRAM, GPU RAM, their total, and the machine's total system power
-- **Memory** — used / total, what is still available, and swap
+- **Memory** — used / total and its percentage, then what is still available and its percentage, then
+  swap
 - **Temperature** — CPU and GPU in °C, and each fan in rpm
 - **Processes** — the eight busiest, with CPU, power where the process reports it, and GPU usage
 
@@ -67,6 +68,10 @@ number people usually mean by "memory used" (Activity Monitor's, and this app's 
 reclaimable `inactive` pages, so it sits at 87–92% on this machine — a 35 GB local model is resident —
 while nothing is wrong. A dot keyed to that figure either fires constantly or flaps. This one reads
 15–16% available with the model loaded, which is clear of the yellow line by design.
+
+The panel shows both, each on its own row — `Memory 39.2 / 64 GB 61%`, `Available 37.1 GB 58%` — because
+they do not divide the machine between them: `inactive` and `speculative` pages count in both. As the
+memory row's remainder, availability read as a contradiction against the used figure beside it.
 
 ### Settings
 
