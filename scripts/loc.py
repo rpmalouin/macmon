@@ -53,7 +53,9 @@ def count(ref: str | None, folder: str, suffix: str, recursive: bool) -> int:
         pattern = f"**/*{suffix}" if recursive else f"*{suffix}"
         return sum(prod(x.read_text()) for x in (ROOT / folder).glob(pattern))
 
-    files = git("ls-tree", "--name-only", ref, f"{folder}/").stdout.splitlines()
+    files = git("ls-tree", "-r", "--name-only", ref, f"{folder}/").stdout.splitlines()
+    if not recursive:  # the part's own files, not the ones below it
+        files = [x for x in files if x.rsplit("/", 1)[0] == folder]
     return sum(prod(git("show", f"{ref}:{x}").stdout) for x in files if x.endswith(suffix))
 
 
