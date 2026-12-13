@@ -1,28 +1,25 @@
 # macmon
 
-Rootless Apple Silicon monitor and Rust library. Shared sampling and metric types live in `src/metrics.rs`, macOS API access in `src/sources.rs`, and CLI commands in `src/app/`.
+Rootless Apple Silicon monitor and Rust library. Sampling and metric types live in `src/metrics.rs`, macOS API access in `src/sources.rs`, the CLI in `src/app/` and the TUI in `src/app/tui/`. Per-process usage (`src/procs.rs`, behind the `procs` feature) comes from libproc for own processes, the setuid `/bin/ps` for other users' and the IORegistry (`IOAccelerator` children) for GPU time. [docs/roadmap.md](docs/roadmap.md) is the maintainer's backlog of ideas: change it only when the person asks.
 
-The TUI is in `src/app/tui/`. Per-process usage (`src/app/procs.rs`) comes from libproc for the user's own processes, the setuid `/bin/ps` for other users' processes, and GPU time from the IORegistry (`IOAccelerator` children).
+The person is the maintainer of this fork, and the agent agrees decisions and approvals with them. There is no review step: the diff is reviewed against the checks below before it is pushed.
 
-## Development
+## Boundaries
 
-- Keep CLI-only code and dependencies behind the `app` feature; preserve library builds with `--no-default-features`.
-- Keep normal metric collection rootless and preserve fallbacks for older systems.
-- Add focused tests for changed behavior. `make prepare` applies formatting and fixes; do not use it as a read-only check.
-- Change dependencies only with `cargo add` / `cargo remove` / `cargo upgrade`, never by hand.
-- Makefile: the first `.PHONY` lists the standard targets (`prepare`, `check`, `test`, `build`, `update`); project-specific targets go after them in their own section with a second `.PHONY`. A target longer than a line or two calls a script in `scripts/` (`sh`, or Python run with `uv run`).
-- Never run Instruments or `xcrun xctrace` (Metal System Trace): on the owner's Mac it froze the window server and needed a hard reset. Profile with sampling tools such as `sample` or a temporary local timer.
-- TUI colors only through `tui/theme.rs` (terminal ANSI colors, no RGB), so macmon follows the terminal's theme.
-- Keep `~/.config/macmon.json` compatible with released versions: same field names and values (`view_type` is `"Sparkline"` / `"Gauge"`).
-- Release builds abort on panic: every terminal mode the TUI enables must be undone in `restore_term_once`.
-- The TUI saves settings on key presses: for manual runs set `HOME` to a temporary directory.
+- Break JSON or Prometheus output, the library API or `~/.config/macmon.json` (same field names and values, `view_type` is `"Sparkline"` / `"Gauge"`), or add a dependency, only with the person's approval. Change dependencies only via `cargo add` / `remove` / `upgrade`.
+- Keep CLI-only code and dependencies behind the `app` feature, so the library builds with `--no-default-features`.
+- Keep metric collection rootless, with fallbacks for older systems.
 
-## Metric sources
+## Code
 
-- Before investigating or changing power sources, read [Power sources and macOS 27](readme.md#power-sources-and-macos-27) and the relevant evidence in [docs/clpc-discovery.md](docs/clpc-discovery.md).
-- Check counter availability before treating zero CPU/ANE readings as zero consumption.
-- Verify CLPC report IDs, CPU/GPU/ANE assignments, and units against an independent reference under separate component loads. Table positions and response to load alone do not establish a mapping.
-- For sampling changes, validate rootless readings with `macmon pipe` on the affected hardware and macOS version. Report runtime results separately from build and unit-test results, and identify untested configurations.
+- TUI colors only through `src/app/tui/theme.rs`, as ANSI colors (no RGB), to follow the terminal's theme.
+- Release builds abort on panic: undo every terminal mode the TUI enables in `restore_term_once`.
+- The TUI saves settings on key presses: set `HOME` to a temporary directory for manual runs.
+- Before power-source work, read [Power sources and macOS 27](readme.md#power-sources-and-macos-27) and [docs/clpc-discovery.md](docs/clpc-discovery.md). Zero CPU/ANE readings may be unavailable counters, not zero consumption. Verify CLPC report IDs, CPU/GPU/ANE assignments and units against an independent reference under separate component loads; table positions and response to load alone prove nothing.
+- A counter missing from one source may be in another: check `Energy Model`, `PMP`, CLPC and SMC before calling it unavailable. A zero that never moves means the source doesn't work. `powermetrics` doesn't show DRAM.
+- New metric fields are optional, `null` without a source, and appear in `macmon debug`; existing fields read 0 without one.
+- Validate sampling changes with `macmon pipe` on the affected hardware and macOS version, and name untested configurations in the report.
+- Keep a change under ~200 production lines (`make loc REF=origin/main`).
 
 ## Workflow
 

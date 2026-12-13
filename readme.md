@@ -104,13 +104,15 @@ a read.
 ## 🚀 The rest of it (shared with upstream)
 
 The command line is upstream's, unchanged. Run `macmon` for the terminal UI, and `macmon --help` for the
-flags.
+flags. Upstream's readme documents what the TUI grew upstream and is here too: the filter queries
+(`/`, `dir:`, `port:`, `app:` and the rest), `Space` to pause the list, and `serve --processes` for
+per-process Prometheus series.
 
 ```sh
 macmon                 # the interactive terminal UI; press ? in it for the keys
 macmon pipe -s 10 -i 500 | jq    # newline-delimited JSON samples
 macmon serve                     # HTTP: /json and /metrics for Prometheus
-macmon serve --install           # the same, as a launchd agent on port 9090
+macmon serve --install           # the same as a LaunchDaemon; --agent for a login agent
 macmon stress cpu --duration 30  # generate load while watching the numbers
 macmon find-clpc                 # find the CLPC power counters under CPU/GPU/ANE load
 macmon debug                     # print what the sampler read and what it made of it
@@ -172,6 +174,8 @@ them through the C ABI of [`ffi/`](ffi) rather than parsing JSON.
     "ram_available": 6871947673, // Bytes the kernel can still hand out: free + inactive + purgeable + speculative, the pressure figure
     "swap_total": 4294967296, // Bytes
     "swap_usage": 2602434560, // Bytes
+    "pressure_level": 0, // Kernel memory pressure level: 0 normal, 1 warning, 2 critical, null when unavailable
+    "pressure_percent": 25, // Memory pressure as in Activity Monitor (0–100), null when unavailable
   },
   "fans": [
     { "name": "fan0", "rpm": 999, "max_rpm": 4900 },
@@ -183,7 +187,7 @@ them through the C ABI of [`ffi/`](ffi) rather than parsing JSON.
     {
       "label": "E",
       "freq_mhz": 1100, // Tier frequency
-      "scaled_ratio": 0.082656614, // Frequency-scaled ratio (0–1)
+      "scaled_ratio": 0.082657, // Frequency-scaled ratio (0–1)
       "active_ratio": 0.18, // Active residency (not frequency-scaled, 0–1)
       "cores": [
         { "die_id": 0, "core_id": 0, "freq_mhz": 1600, "scaled_ratio": 0.14, "active_ratio": 0.24 },
@@ -193,7 +197,7 @@ them through the C ABI of [`ffi/`](ffi) rather than parsing JSON.
     {
       "label": "P",
       "freq_mhz": 1800,
-      "scaled_ratio": 0.015181795,
+      "scaled_ratio": 0.015182,
       "active_ratio": 0.04,
       "cores": [
         { "die_id": 0, "core_id": 0, "freq_mhz": 2100, "scaled_ratio": 0.05, "active_ratio": 0.08 },
@@ -203,10 +207,10 @@ them through the C ABI of [`ffi/`](ffi) rather than parsing JSON.
   ],
   // Deprecated, use cpu_tiers: ecpu_* is the lowest tier, pcpu_* the highest
   "ecpu_freq_mhz": 1100,
-  "ecpu_scaled_ratio": 0.082656614,
+  "ecpu_scaled_ratio": 0.082657,
   "ecpu_active_ratio": 0.18,
   "pcpu_freq_mhz": 1800,
-  "pcpu_scaled_ratio": 0.015181795,
+  "pcpu_scaled_ratio": 0.015182,
   "pcpu_active_ratio": 0.04,
   "ecpu_cores": [/* cores of the first tier */],
   "pcpu_cores": [/* cores of the last tier */],
@@ -216,15 +220,30 @@ them through the C ABI of [`ffi/`](ffi) rather than parsing JSON.
   "pcpu_usage": [1800, 0.015181795], // [pcpu_freq_mhz, pcpu_scaled_ratio]
   "gpu_usage": [461, 0.021497859], // [gpu_freq_mhz, gpu_scaled_ratio]
   "gpu_freq_mhz": 461, // GPU frequency
-  "gpu_scaled_ratio": 0.021497859, // Frequency-scaled ratio (0–1)
+  "gpu_scaled_ratio": 0.021498, // Frequency-scaled ratio (0–1)
   "gpu_active_ratio": 0.09, // GPU active residency ratio (not frequency-scaled, 0–1)
-  "cpu_power": 0.20486385, // Watts
-  "gpu_power": 0.017451683, // Watts
+  "cpu_power": 0.204864, // Watts
+  "gpu_power": 0.017452, // Watts
   "ane_power": 0.0, // Watts
-  "all_power": 0.22231553, // Watts
+  "chip_power": 1.413055, // Whole chip, Watts
+  "all_power": 1.413055, // Deprecated, use chip_power
   "sys_power": 5.876533, // Watts
-  "ram_power": 0.11635789, // Watts
-  "gpu_ram_power": 0.0009615385, // GPU SRAM power, Watts
+  "ram_power": 0.116358, // Memory (DRAM), Watts
+  "dcs_power": 0.081194, // Memory controller, Watts, null without a source
+  "media_power": null, // Video encoder and image processor, Watts, null except on M6
+  "gpu_ram_power": 0.000962, // Deprecated, GPU SRAM power, Watts
+  "dc_in_power": 11.56, // Power adapter input, Watts, null without a source
+  "display_power": null, // Built-in display backlight, Watts, null without a source
+  "net_in": 148210, // Bytes per second received by the Ethernet and Wi-Fi interfaces, null without one
+  "net_out": 20544, // Bytes per second sent by the Ethernet and Wi-Fi interfaces, null without one
+  "disk_read": 1048576, // Bytes per second read from the disks, without disk images, null when unavailable
+  "disk_write": 262144, // Bytes per second written to the disks, without disk images, null when unavailable
+  "uptime": 273600, // Seconds since boot, null when unavailable
+  "battery_percent": 87, // Battery charge (0–100), null without a battery
+  "battery_charging": true, // null without a battery
+  "battery_plugged": true, // External power connected, charging or not, null without a battery
+  "gpu_mem_alloc": 2902786048, // Bytes of system memory allocated by the GPU, null when unavailable
+  "gpu_mem_in_use": 1056669696, // Bytes of system memory in use by the GPU, null when unavailable
 }
 ```
 
@@ -303,6 +322,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+If your application already has a timer, create the sampler before the first tick and reuse it:
+
+```rust
+// Call this on each tick of your application's timer.
+let metrics = sampler.get_metrics_now()?;
+```
+
+`get_metrics_now()` reads the hardware immediately. It calculates counter-based metrics over the time since the previous sample taken by either method, or since sampler initialization on the first call.
+
 `get_metrics(duration_ms)` blocks the calling thread while collecting one IOReport delta over the complete interval. For a UI, server, or async application, create the sampler inside a dedicated worker thread and send the completed metrics back through a channel:
 
 ```rust
@@ -347,7 +375,10 @@ with `make macapp-install` from a clone, and [FORK.md](FORK.md) records what div
 how to keep the two in step. Upstream's issues and pull requests are their own:
 [`vladkens/macmon`](https://github.com/vladkens/macmon).
 
-## 📝 License
+- Real CPU and memory of other users' processes, such as `WindowServer` and root services. The kernel refuses them to htop and btop, which show 0; macmon reads them through the system's `ps`.
+- CPU, ANE and total power, frequencies of each CPU cluster, and memory pressure.
+- Power and GPU use per process.
+- A process filter with queries (`mem:>1g`, `app:safari`), open files and sockets of a process.
 
 Distributed under the [MIT License](LICENSE), as upstream, and the same terms cover this fork's changes.
 

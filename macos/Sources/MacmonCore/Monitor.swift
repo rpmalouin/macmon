@@ -46,6 +46,8 @@ public final class Monitor {
       var processSampler: ProcessSampler?
 
       while !self.stopped {
+        // The GPU watts of this tick, for the process sampler's per-process share.
+        var gpuWatts = 0.0
         do {
           if sampler == nil {
             let created = try Sampler()
@@ -53,6 +55,7 @@ public final class Monitor {
             self.publish(soc: try created.soc())
           }
           let next = try sampler?.next(durationMs: self.intervalMs)
+          gpuWatts = next?.gpuPower ?? 0
           self.publish(sample: next, failure: nil)
         } catch {
           self.publish(sample: nil, failure: String(describing: error))
@@ -67,7 +70,8 @@ public final class Monitor {
             try created.warmUp() // the first call of a sampler reports zero rates
             processSampler = created
           }
-          self.publish(processes: try processSampler?.next(topN: Self.topProcesses) ?? [])
+          self.publish(
+            processes: try processSampler?.next(topN: Self.topProcesses, gpuWatts: gpuWatts) ?? [])
         } catch {
           // A process list that cannot be read leaves the metrics alone.
           self.publish(failure: String(describing: error))

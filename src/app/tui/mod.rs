@@ -14,7 +14,7 @@ use std::io::{self, Stdout, Write, stdout};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use info::Info;
@@ -108,24 +108,22 @@ fn set_mouse_capture(out: &mut impl Write, on: bool, want: bool) -> io::Result<b
 // MARK: Threads
 
 enum Event {
-  Update(Box<Metrics>),
+  /// Metrics with the processes sampled on the same tick, if any, and the showing they are of.
+  Update {
+    metrics: Box<Metrics>,
+    procs: Option<(u64, Vec<ProcInfo>)>,
+  },
   /// The sampler failed: the app ends with this error.
   Failed(String),
-  /// A process sample with the number of the panel showing it was started in.
-  Procs {
-    showing: u64,
-    procs: Vec<ProcInfo>,
-  },
   Key(KeyEvent),
   Mouse(MouseEvent),
   /// The terminal window lost focus.
   FocusLost,
-  /// Redraw: the periodic tick, and a resize, so the mouse targets follow the new layout at once.
-  Tick,
+  /// A resize: a redraw, so the mouse targets follow the new layout at once.
+  Resize,
 }
 
-/// App event of a terminal event: keys, left clicks and the wheel, focus loss, and a resize as a
-/// redraw.
+/// App event of a terminal event: keys, left clicks and the wheel, focus loss, and a resize.
 /// Mouse capture reports every move too; moves, drags and releases are dropped here, so they
 /// don't cost a frame each.
 fn input_event(event: event::Event) -> Option<Event> {
@@ -141,71 +139,46 @@ fn input_event(event: event::Event) -> Option<Event> {
       action.then_some(Event::Mouse(mouse))
     }
     event::Event::FocusLost => Some(Event::FocusLost),
-    event::Event::Resize(..) => Some(Event::Tick),
+    event::Event::Resize(..) => Some(Event::Resize),
     _ => None,
   }
 }
 
-/// Window of the first process sample after the panel shows up, so the list fills in quickly.
-const PROCS_WARMUP: Duration = Duration::from_millis(TUI_MIN_MS as u64);
+/// Least time between process samples, the baseline included: the first list comes this long
+/// after the panel shows up, and at shorter intervals the list skips ticks.
+const PROCS_MIN_GAP: Duration = Duration::from_millis(250);
 
-/// Sends input events and a `Tick` every `tick` ms; stops once the app is gone.
-fn run_inputs_thread(tx: mpsc::Sender<Event>, tick: u64) {
-  let tick_rate = Duration::from_millis(tick);
+/// Whether processes sampled at `at` are at least `PROCS_MIN_GAP` after the previous sample at
+/// `last`.
+fn procs_due(last: Instant, at: Instant) -> bool {
+  at.saturating_duration_since(last) >= PROCS_MIN_GAP
+}
 
+/// Sends input events; stops once the app is gone. Nothing redraws on a timer: every frame
+/// follows an event (a sample, an input, a resize), as nothing on screen changes without one.
+fn run_inputs_thread(tx: mpsc::Sender<Event>) {
   thread::spawn(move || {
-    let mut last_tick = Instant::now();
-
     loop {
-      if event::poll(tick_rate).unwrap()
-        && let Some(event) = input_event(event::read().unwrap())
+      if let Some(event) = input_event(event::read().unwrap())
         && tx.send(event).is_err()
       {
         return;
       }
-
-      if last_tick.elapsed() >= tick_rate {
-        if tx.send(Event::Tick).is_err() {
-          return;
-        }
-        last_tick = Instant::now();
-      }
     }
   });
 }
 
-/// Sends metrics: the first sample after 100 ms, then one per interval; stops once the app is
-/// gone or after an error.
-fn run_sampler_thread(tx: mpsc::Sender<Event>, msec: Arc<RwLock<u32>>) {
-  thread::spawn(move || {
-    let sample = || -> WithError<()> {
-      let mut sampler = Sampler::new()?;
-      let mut window = 100;
-
-      loop {
-        let metrics = sampler.get_metrics(window)?;
-        if tx.send(Event::Update(Box::new(metrics))).is_err() {
-          return Ok(());
-        }
-        window = msec.read().map_or(TUI_MIN_MS, |x| *x).max(TUI_MIN_MS);
-      }
-    };
-    if let Err(err) = sample() {
-      let _ = tx.send(Event::Failed(err.to_string()));
-    }
-  });
-}
-
-/// Whether the process panel is on screen, shared with the process thread, which samples only
-/// while it is. Every change wakes the thread, and every show starts a new showing, so the thread
-/// also notices a hide when the panel is back before it gets to look.
+/// Whether the process panel is on screen, shared with the sampling thread, which samples
+/// processes only while it is. Every change, and a new interval, wakes the thread, and every show
+/// starts a new showing, so the thread also notices a hide when the panel is back before it gets
+/// to look.
 #[derive(Debug, Default)]
 struct ProcsShown {
   state: Mutex<Showing>,
   changed: Condvar,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default)]
 struct Showing {
   /// The panel is on screen.
   on: bool,
@@ -228,59 +201,127 @@ impl ProcsShown {
     }
   }
 
-  /// Blocks until the panel is on screen; returns the number of that showing.
-  fn wait_shown(&self) -> u64 {
-    let state = self.changed.wait_while(self.state.lock().unwrap(), |state| !state.on);
-    state.unwrap().count
-  }
-
-  /// Waits `timeout`, or less once the showing `count` ends (a hide, also with a show right
-  /// after it); returns whether it goes on.
-  fn wait_while_shown(&self, count: u64, timeout: Duration) -> bool {
-    let same = |state: &mut Showing| *state == Showing { on: true, count };
-    let state = self.state.lock().unwrap();
-    let (mut state, _) = self.changed.wait_timeout_while(state, timeout, same).unwrap();
-    same(&mut state)
-  }
-}
-
-/// Sampler of a showing in `run_procs_thread`: samples processes with a new `ProcSampler`.
-fn proc_sampler() -> impl FnMut() -> Vec<ProcInfo> {
-  let mut sampler = ProcSampler::new();
-  move || sampler.sample()
-}
-
-/// Sends `Event::Procs` every `msec` while the process panel is `shown` and blocks otherwise.
-/// Each showing gets a new sampler from `new_sampler`, so rates after a hide don't average over
-/// the hidden time; a hide ends the wait for the next sample at once, also during a long
-/// interval. Every sample carries the showing it was started in, so the app can drop one that
-/// a hide (and maybe a show) overtook while it ran. Exits when the receiver is gone.
-fn run_procs_thread<S: FnMut() -> Vec<ProcInfo>>(
-  tx: mpsc::Sender<Event>,
-  msec: Arc<RwLock<u32>>,
-  shown: Arc<ProcsShown>,
-  new_sampler: impl Fn() -> S + Send + 'static,
-) -> JoinHandle<()> {
-  thread::spawn(move || {
-    loop {
-      let showing = shown.wait_shown();
-
-      // the first sample only sets the baseline: its CPU and power rates are zero
-      let started = Instant::now();
-      let mut sample = new_sampler();
-      sample();
-      let mut wait = PROCS_WARMUP.saturating_sub(started.elapsed());
-
-      while shown.wait_while_shown(showing, wait) {
-        let started = Instant::now();
-        if tx.send(Event::Procs { showing, procs: sample() }).is_err() {
-          return;
-        }
-        let interval = Duration::from_millis((*msec.read().unwrap()).max(TUI_MIN_MS).into());
-        wait = interval.saturating_sub(started.elapsed());
-      }
+  /// Sets the interval in `msec`; a change wakes the sampling thread. Under the lock of the
+  /// state, so the thread can't miss it between its check and its wait.
+  fn set_interval(&self, msec: &RwLock<u32>, interval: u32) {
+    let _state = self.state.lock().unwrap();
+    let mut msec = msec.write().unwrap();
+    if *msec != interval {
+      *msec = interval;
+      self.changed.notify_all();
     }
-  })
+  }
+
+  /// Waits until `deadline`, or less once the showing isn't `showing` any more (also a hide with
+  /// a show right after it) or `msec` isn't `interval`; returns the showing then.
+  fn wait_change(
+    &self,
+    showing: Option<u64>,
+    msec: &RwLock<u32>,
+    interval: u32,
+    deadline: Instant,
+  ) -> Option<u64> {
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    let same = |state: &mut Showing| {
+      state.on.then_some(state.count) == showing && *msec.read().unwrap() == interval
+    };
+    let (state, _) =
+      self.changed.wait_timeout_while(self.state.lock().unwrap(), timeout, same).unwrap();
+    state.on.then_some(state.count)
+  }
+}
+
+/// Sends `Event::Update` with metrics on every tick of the interval in `msec`: the first after
+/// 100 ms, then anchored on the previous tick. A shorter interval moves the pending tick closer
+/// at once, a longer one applies after it. While the panel is `shown` the update also carries
+/// processes, when the tick is at least `PROCS_MIN_GAP` after the previous process sample, with
+/// the average GPU power of the metrics in between to share by GPU time. Each showing gets a new
+/// process sampler with a baseline, so rates don't span the hidden time, ends the metrics window
+/// there unless it is shorter than `PROCS_MIN_GAP`, and moves the next tick to `PROCS_MIN_GAP`
+/// after it, so the list fills in quickly (also the first tick, as the panel shows on the first
+/// frame). Process samples carry their showing, so the app can drop one a hide overtook. Stops
+/// once the app is gone or after a metrics error.
+fn run_sampler_thread(tx: mpsc::Sender<Event>, msec: Arc<RwLock<u32>>, shown: Arc<ProcsShown>) {
+  thread::spawn(move || {
+    let sample = || -> WithError<()> {
+      let period = |interval: u32| Duration::from_millis(interval.max(TUI_MIN_MS).into());
+      let mut sampler = Sampler::new()?;
+      let mut interval = *msec.read().unwrap();
+      let mut last_tick = Instant::now();
+      let mut tick = last_tick + Duration::from_millis(100);
+      // the showing, its sampler and the start of its last sample
+      let mut procs: Option<(u64, ProcSampler, Instant)> = None;
+      // GPU energy (J) and time (s) of the metrics since the last process sample, for its GPU
+      // power, and when the last metrics were taken: their window ends there
+      let (mut gpu_joules, mut gpu_secs, mut metrics_at) = (0.0, 0.0, Instant::now());
+
+      loop {
+        let showing = procs.as_ref().map(|p| p.0);
+        let now_showing = shown.wait_change(showing, &msec, interval, tick);
+        if now_showing != showing {
+          match now_showing {
+            // the panel was hidden: stop sampling processes
+            None => procs = None,
+            // the panel was shown (or hidden and shown again): the metrics up to now, so the GPU
+            // power of the first list covers its own window; a new sampler and its baseline,
+            // which has no rates yet, and the first list `PROCS_MIN_GAP` later
+            Some(showing) => {
+              if metrics_at.elapsed() >= PROCS_MIN_GAP {
+                let metrics = Box::new(sampler.get_metrics_now()?);
+                metrics_at = Instant::now();
+                if tx.send(Event::Update { metrics, procs: None }).is_err() {
+                  return Ok(());
+                }
+              }
+
+              let (started, mut sampler) = (Instant::now(), ProcSampler::new());
+              sampler.sample(0.0);
+              procs = Some((showing, sampler, started));
+              (gpu_joules, gpu_secs) = (0.0, 0.0);
+              tick = started + PROCS_MIN_GAP;
+            }
+          }
+
+          continue;
+        }
+
+        let new_interval = *msec.read().unwrap();
+        if new_interval != interval {
+          interval = new_interval;
+          tick = tick.min(crate::next_tick(last_tick, period(interval), Instant::now()));
+          continue;
+        }
+
+        // metrics first, so they stay on the tick and their windows even; processes after, as
+        // their windows are coarse (>= 250 ms) and a slow `ps` delays only the list
+        let metrics = Box::new(sampler.get_metrics_now()?);
+        let now = Instant::now();
+        let secs = now.duration_since(metrics_at).as_secs_f64();
+        gpu_joules += metrics.gpu_power as f64 * secs;
+        gpu_secs += secs;
+        metrics_at = now;
+        let list = match &mut procs {
+          Some((showing, sampler, last)) if procs_due(*last, tick) => {
+            *last = tick;
+            let gpu_w = (gpu_joules / gpu_secs.max(f64::MIN_POSITIVE)) as f32;
+            (gpu_joules, gpu_secs) = (0.0, 0.0);
+            Some((*showing, sampler.sample(gpu_w)))
+          }
+          _ => None,
+        };
+        if tx.send(Event::Update { metrics, procs: list }).is_err() {
+          return Ok(());
+        }
+
+        last_tick = tick;
+        tick = crate::next_tick(tick, period(interval), Instant::now());
+      }
+    };
+
+    if let Err(err) = sample() {
+      let _ = tx.send(Event::Failed(err.to_string()));
+    }
+  });
 }
 
 // MARK: App
@@ -298,7 +339,7 @@ pub struct App {
   cpu_power: PowerStore,
   gpu_power: PowerStore,
   ane_power: PowerStore,
-  all_power: PowerStore,
+  chip_power: PowerStore,
   sys_power: PowerStore,
 
   cpu_temp: TempStore,
@@ -312,7 +353,7 @@ pub struct App {
 
   /// Process panel state with the latest process list (none until the first sample with rates).
   proc_view: ProcView,
-  /// Whether the process panel is on screen; the process thread samples only then.
+  /// Whether the process panel is on screen; the sampling thread samples processes only then.
   procs_shown: Arc<ProcsShown>,
   /// The window of the last frame has room for the process list, whether it is shown or not;
   /// `p` works only then (no room before the first frame).
@@ -343,7 +384,7 @@ impl App {
     self.cpu_power.push(data.cpu_power as f64);
     self.gpu_power.push(data.gpu_power as f64);
     self.ane_power.push(data.ane_power as f64);
-    self.all_power.push(data.all_power as f64);
+    self.chip_power.push(data.chip_power as f64);
     self.sys_power.push(data.sys_power as f64);
 
     self.clusters.push(&data);
@@ -375,11 +416,17 @@ impl App {
 
   /// Stores a process sample started in the panel's `showing`. Only one of the current showing
   /// gets in: one still in flight when the panel got hidden is dropped, also when the panel is
-  /// back by now, so a re-shown panel reads "collecting…" until its own first sample.
-  fn update_procs(&mut self, showing: u64, procs: Vec<ProcInfo>) {
+  /// back by now, so a re-shown panel reads "collecting…" until its own first sample. In a VM no
+  /// process has a power reading: process energy doesn't move there.
+  fn update_procs(&mut self, showing: u64, mut procs: Vec<ProcInfo>) {
+    if self.soc.vm {
+      procs.iter_mut().for_each(|proc| proc.cpu_power_w = None);
+    }
     if self.procs_shown.showing() == Some(showing) {
       self.proc_view.set_procs(procs);
-      if let Some(info) = &mut self.info {
+      if let Some(info) = &mut self.info
+        && !self.proc_view.paused
+      {
         info.update_proc(self.proc_view.procs().unwrap_or_default());
         info.refresh(&*self.kill.sys);
       }
@@ -387,7 +434,7 @@ impl App {
   }
 
   /// Applies one event. Returns `Break` when the app should quit. Keys can change the interval,
-  /// which `msec` hands on to the sampling threads.
+  /// which `msec` hands on to the sampling thread.
   fn handle_event(&mut self, event: Event, msec: &RwLock<u32>) -> ControlFlow<()> {
     let flow = match event {
       Event::Key(key) => self.handle_key(key),
@@ -395,12 +442,12 @@ impl App {
         self.handle_mouse(mouse);
         return ControlFlow::Continue(());
       }
-      Event::Update(data) => {
-        self.update_metrics(*data);
-        return ControlFlow::Continue(());
-      }
-      Event::Procs { showing, procs } => {
-        self.update_procs(showing, procs);
+      Event::Update { metrics, procs } => {
+        self.update_metrics(*metrics);
+        if let Some((showing, procs)) = procs {
+          self.update_procs(showing, procs);
+        }
+
         return ControlFlow::Continue(());
       }
       // switching away is done typing: keys back as shortcuts, the filter stays
@@ -409,11 +456,11 @@ impl App {
         self.info.iter_mut().for_each(|info| info.typing = false);
         return ControlFlow::Continue(());
       }
-      Event::Tick => return ControlFlow::Continue(()),
+      Event::Resize => return ControlFlow::Continue(()),
       Event::Failed(_) => return ControlFlow::Break(()),
     };
 
-    *msec.write().unwrap() = self.cfg.interval();
+    self.procs_shown.set_interval(msec, self.cfg.interval());
     flow
   }
 
@@ -441,6 +488,10 @@ impl App {
     if let Some(mut info) = self.info.take() {
       // the help opens over it, unless `?` is typed into its filter; the overlay sees the key
       // too (it clears `copied`)
+      if key.code == KeyCode::Char(' ') && !info.typing {
+        self.proc_view.toggle_pause();
+      }
+
       let help = key.code == KeyCode::Char('?') && !info.typing;
       self.help = help.then_some(0);
       self.info = info.handle_key(key, &*self.kill.sys).then_some(info);
@@ -468,8 +519,10 @@ impl App {
       KeyCode::Char('v') => self.cfg.toggle_view_type(),
       // the last `Char` arm: it takes every character left while the list is on screen
       KeyCode::Char(c) if self.procs_visible() => match (c, self.proc_view.selected()) {
-        ('i', Some(proc)) => self.info = Some(Info::new(proc, &*self.kill.sys)),
-        ('k', Some(proc)) => self.kill.open(proc),
+        ('i', Some(proc)) if !self.proc_view.exited(proc) => {
+          self.info = Some(Info::new(proc, &*self.kill.sys))
+        }
+        ('k', Some(proc)) if !self.proc_view.exited(proc) => self.kill.open(proc),
         ('e', Some(proc)) if !proc.path.is_empty() => self.kill.sys.reveal(&proc.path),
         ('c', Some(proc)) if !proc.path.is_empty() => {
           self.kill.sys.copy(&proc.path);
@@ -518,7 +571,8 @@ impl App {
 
   /// Screen layout for the current settings and metrics.
   fn layout(&self, area: Rect) -> LayoutPlan {
-    compute_layout(area, self.cfg.show_procs, self.clusters.items.len())
+    let (procs, clusters) = (self.cfg.show_procs, self.clusters.items.len());
+    compute_layout(area, procs, clusters, !self.soc.vm)
   }
 
   /// Layout of a frame for the window `area`, with the state that follows the window updated
@@ -537,7 +591,7 @@ impl App {
     self.render_metrics_box(f, &plan);
     if let Some(r) = plan.proc {
       self.render_proc_box(f, r);
-      self.info.iter_mut().for_each(|info| info.render(f, r));
+      self.info.iter_mut().for_each(|info| info.render(f, r, self.proc_view.paused));
       self.kill.render(f, r);
     }
     if let Some(scroll) = self.help {
@@ -553,12 +607,11 @@ impl App {
     let msec = Arc::new(RwLock::new(self.cfg.interval()));
 
     let (tx, rx) = mpsc::channel::<Event>();
-    run_sampler_thread(tx.clone(), msec.clone());
-    run_procs_thread(tx.clone(), msec.clone(), self.procs_shown.clone(), proc_sampler);
+    run_sampler_thread(tx.clone(), msec.clone(), self.procs_shown.clone());
 
     // the guard restores the terminal on every way out of here, `?` included
     let (mut term, _guard) = enter_term()?;
-    run_inputs_thread(tx.clone(), 250);
+    run_inputs_thread(tx.clone());
     self.three_level_bars = theme::detect_three_level_bars();
 
     let mut mouse = false;
@@ -582,9 +635,9 @@ impl App {
 mod tests {
   use std::num::NonZeroU16;
   use std::ops::ControlFlow;
+  use std::sync::RwLock;
   use std::sync::atomic::AtomicBool;
-  use std::sync::{Arc, Mutex, RwLock, mpsc};
-  use std::time::Duration;
+  use std::time::{Duration, Instant};
 
   use macmon::procs::ProcInfo;
   use macmon::{CpuTierInfo, CpuTierMetrics, FanMetric, MemMetrics, Metrics, SocInfo, TempMetrics};
@@ -601,7 +654,7 @@ mod tests {
   use super::kill::tests::FakeSys;
   use super::layout::Metric;
   use super::theme::{self, gradient};
-  use super::{App, Event, restore_term_once, run_procs_thread};
+  use super::{App, Event, ProcsShown, procs_due, restore_term_once};
   use crate::config::{Config, ProcSort, RatioMode, TUI_MAX_MS, TUI_MIN_MS, TempConfig, ViewType};
   use crate::fds::{Kind, OpenFile};
 
@@ -653,6 +706,7 @@ mod tests {
         ram_available: 14 << 30,
         swap_total: 2 << 30,
         swap_usage: 1 << 30,
+        ..Default::default()
       },
       fans: vec![FanMetric { name: "fan0".to_string(), rpm: 1200, max_rpm: Some(6000) }],
       cpu_tiers: vec![cpu_tier("E", 1800, 0.42, 0.5), cpu_tier("P", 3200, 0.77, 0.8)],
@@ -662,7 +716,7 @@ mod tests {
       cpu_power: 4.5,
       gpu_power: 2.0,
       ane_power: 0.1,
-      all_power: 6.6,
+      chip_power: 6.6,
       sys_power: 12.0,
       ..Default::default()
     }
@@ -724,8 +778,10 @@ mod tests {
       path: String::new(),
       user: "root".to_string(),
       cpu_pct: 12.5,
+      cpu_time_ns: 0,
       mem_bytes: 64 << 20,
-      power_w: Some(0.5),
+      cpu_power_w: Some(0.5),
+      gpu_power_w: 0.0,
       gpu_pct: 3.0,
       started: None,
     };
@@ -744,21 +800,23 @@ mod tests {
       "WindowServer" => WINDOW_SERVER.to_string(),
       _ => format!("/Applications/{name}.app/Contents/MacOS/{name}"),
     };
-    let proc = |pid: i32, name: &str, cpu, mem_mb: u64, power_w, gpu_pct| ProcInfo {
+    let proc = |pid: i32, name: &str, cpu, secs: u64, mem_mb: u64, power_w, gpu_pct| ProcInfo {
       pid,
       name: name.to_string(),
       path: path(name),
       user: if pid < 100 { "root" } else { "vlad" }.to_string(),
       cpu_pct: cpu,
+      cpu_time_ns: secs * 1_000_000_000,
       mem_bytes: mem_mb << 20,
-      power_w,
+      cpu_power_w: power_w,
+      gpu_power_w: 0.0,
       gpu_pct,
       started: (pid >= 100).then_some((pid as u64, 0)),
     };
     vec![
-      proc(1, "launchd", 0.0, 20, None, 0.0),
-      proc(631, "WindowServer", 25.0, 300, Some(1.5), 40.0),
-      proc(2301, "Safari", 12.0, 1536, Some(0.8), 5.0),
+      proc(1, "launchd", 0.0, 3 * 3600 + 25 * 60 + 7, 20, None, 0.0),
+      proc(631, "WindowServer", 25.0, 2 * 86_400 + 5 * 3600, 300, Some(1.5), 40.0),
+      proc(2301, "Safari", 12.0, 754, 1536, Some(0.8), 5.0),
     ]
   }
 
@@ -791,6 +849,115 @@ mod tests {
     let mut app = app_with_procs(procs.collect());
     render_buffer(&mut app, 200, 50);
     app
+  }
+
+  // Synthetic frame for the GitHub social preview, see scripts/social-card.py
+  #[test]
+  #[ignore]
+  fn dump_card_screen() {
+    let tier = |label: &str, cores| CpuTierInfo { label: label.to_string(), cores, freqs: vec![] };
+    let soc = SocInfo {
+      chip_name: "Apple M5 Pro".to_string(),
+      memory_gb: 48,
+      cpu_tiers: vec![tier("P", 12), tier("S", 6)],
+      gpu_cores: 20,
+      ..Default::default()
+    };
+    let mut cfg = Config::default();
+    cfg.proc_sort = ProcSort::Power;
+    let mut app = App::from_parts(soc, cfg);
+    let mut seed = 7u32;
+    let mut noise = move || {
+      seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+      (seed >> 16) as f32 / 65_536.0
+    };
+    for i in 0..240 {
+      let t = i as f32;
+      let e = (0.35 + 0.2 * (t / 6.0).sin() + 0.25 * noise()).clamp(0.05, 0.95);
+      let pc = (0.6 + 0.25 * (t / 9.0).sin() + 0.2 * noise()).clamp(0.05, 0.98);
+      let g = (0.55 + 0.3 * (t / 13.0).cos() + 0.15 * noise()).clamp(0.05, 0.98);
+      let mut m = test_metrics();
+      m.temp =
+        TempMetrics { cpu_temp_avg: Some(48.0 + 30.0 * pc), gpu_temp_avg: Some(42.0 + 25.0 * g) };
+      m.memory = MemMetrics {
+        ram_total: 48 << 30,
+        ram_usage: ((28.0 + 6.0 * (t / 40.0).sin()) * (1u64 << 30) as f32) as u64,
+        ram_available: ((12.0 + 4.0 * (t / 55.0).cos()) * (1u64 << 30) as f32) as u64,
+        swap_total: 4 << 30,
+        swap_usage: 1 << 30,
+        pressure_level: Some(0),
+        pressure_percent: Some((35.0 + 30.0 * (t / 30.0).sin().abs()) as u8),
+      };
+      m.cpu_tiers = vec![cpu_tier("P", 3900, e * 0.9, e), cpu_tier("S", 4600, pc * 0.95, pc)];
+      m.gpu_freq_mhz = 1578;
+      m.gpu_scaled_ratio = g * 0.9;
+      m.gpu_active_ratio = g;
+      m.cpu_power = 3.0 + 28.0 * pc;
+      m.gpu_power = 1.0 + 22.0 * g;
+      m.ane_power = 0.6 + 0.5 * (t / 4.0).sin().abs();
+      m.ram_power = 0.6 + 2.0 * pc;
+      m.chip_power = m.cpu_power + m.gpu_power + m.ane_power + m.ram_power;
+      m.sys_power = m.chip_power + 9.0;
+      m.fans = vec![FanMetric {
+        name: "fan0".to_string(),
+        rpm: (1800.0 + 2400.0 * pc) as u32,
+        max_rpm: Some(5800),
+      }];
+      app.update_metrics(m);
+    }
+    let (w, h) = (92, 27);
+    render_buffer(&mut app, w, h);
+    let proc =
+      |pid: i32, name: &str, user: &str, cpu: f32, mins: u64, mem_mb: u64, power, gpu| ProcInfo {
+        pid,
+        name: name.to_string(),
+        path: String::new(),
+        user: user.to_string(),
+        cpu_pct: cpu,
+        cpu_time_ns: mins * 60_000_000_000,
+        mem_bytes: mem_mb << 20,
+        cpu_power_w: power,
+        gpu_power_w: 0.0,
+        gpu_pct: gpu,
+        started: Some((pid as u64, 0)),
+      };
+    put_procs(
+      &mut app,
+      vec![
+        proc(4120, "ollama", "dev", 412.0, 95, 18_400, Some(14.2), 71.0),
+        proc(3881, "rustc", "dev", 612.0, 12, 2_150, Some(9.8), 0.0),
+        proc(3790, "cargo", "dev", 38.0, 14, 310, Some(1.1), 0.0),
+        proc(512, "WindowServer", "_windowserver", 24.0, 2_900, 640, None, 9.0),
+        proc(2210, "Safari", "dev", 11.0, 340, 1_420, Some(0.7), 3.0),
+        proc(2655, "node", "dev", 18.0, 210, 880, Some(0.6), 0.0),
+        proc(2302, "Code Helper (GPU)", "dev", 6.0, 150, 420, Some(0.4), 4.0),
+        proc(1, "launchd", "root", 0.3, 410, 24, None, 0.0),
+        proc(301, "kernel_task", "root", 9.0, 5_200, 2_048, None, 0.0),
+        proc(2811, "Docker", "dev", 4.0, 600, 3_900, Some(0.3), 0.0),
+        proc(2490, "Terminal", "dev", 2.0, 120, 180, Some(0.1), 0.5),
+        proc(1800, "mds_stores", "root", 3.0, 90, 160, None, 0.0),
+        proc(2101, "Finder", "dev", 0.8, 45, 210, Some(0.05), 0.2),
+        proc(2958, "python3", "dev", 7.5, 25, 640, Some(0.3), 0.0),
+        proc(410, "sshd", "root", 0.1, 3, 12, None, 0.0),
+        proc(2730, "git", "dev", 1.5, 1, 48, Some(0.08), 0.0),
+        proc(1650, "photoanalysisd", "dev", 0.5, 30, 150, Some(0.02), 0.0),
+      ],
+    );
+    let buf = render_buffer(&mut app, w, h);
+    let cells: Vec<_> = buf
+      .content
+      .iter()
+      .map(|c| {
+        serde_json::json!([
+          c.symbol(),
+          format!("{:?}", c.fg),
+          format!("{:?}", c.bg),
+          c.modifier.bits()
+        ])
+      })
+      .collect();
+    let out = std::env::var("CARD_OUT").unwrap();
+    std::fs::write(out, serde_json::json!({"w": w, "h": h, "cells": cells}).to_string()).unwrap();
   }
 
   fn shown_pids(app: &App) -> Vec<i32> {
@@ -1003,6 +1170,24 @@ mod tests {
   }
 
   #[test]
+  fn disabling_a_saved_filter_does_not_report_no_match_for_an_empty_sample() {
+    let mut app = app_with_procs(varied_procs());
+    for c in "/nothing-matches".chars() {
+      assert!(app.handle_key(key(c)).is_continue());
+    }
+
+    assert!(press(&mut app, KeyCode::Enter).is_continue());
+    assert!(screen_text(&render_buffer(&mut app, 200, 50)).contains("no process matches"));
+    assert!(app.handle_key(key('f')).is_continue());
+    app.proc_view.set_procs(vec![]);
+    let screen = screen_text(&render_buffer(&mut app, 200, 50));
+    assert!(!screen.contains("no process matches"));
+    assert!(screen.contains("proc 0 ─ / nothing-matches"));
+    assert!(app.handle_key(key('f')).is_continue());
+    assert!(screen_text(&render_buffer(&mut app, 200, 50)).contains("no process matches"));
+  }
+
+  #[test]
   fn typing_filter_ignores_global_keys() {
     let mut app = app_with_procs(varied_procs());
     assert!(app.handle_key(key('/')).is_continue());
@@ -1064,6 +1249,7 @@ mod tests {
     // first, PIDs and text from the start
     let cases = [
       ("MEM", Mem, true, [2301, 631, 1], [1, 631, 2301]),
+      ("TIME", Time, true, [631, 1, 2301], [2301, 1, 631]),
       ("PID", Pid, false, [1, 631, 2301], [2301, 631, 1]),
     ];
     for (column, sort, desc, first, reversed) in cases {
@@ -1312,19 +1498,49 @@ mod tests {
       chip_name: "Apple M2 (Virtual)".to_string(),
       memory_gb: 8,
       cpu_tiers: vec![tier],
+      vm: true,
       ..Default::default()
     };
     let mut app = App::from_parts(soc, Config::default());
     let metrics = Metrics { cpu_tiers: vec![cpu_tier("_", 0, 0.63, 0.63)], ..Default::default() };
     app.update_metrics(Metrics { memory: test_metrics().memory, ..metrics });
+    // own processes have an energy counter, but it does not move in a VM; launchd has none
+    let app = &mut with_procs(app, varied_procs());
 
-    let buf = render_buffer(&mut app, 200, 50);
+    let buf = render_buffer(app, 200, 50);
     assert!(row(&buf, 0).starts_with("╭─ Apple M2 (Virtual) (4CPU 8GB) ─"), "{}", row(&buf, 0));
     let screen = screen_text(&buf);
     for title in ["CPU 63% ─", "GPU 0% ─"] {
       assert!(screen.contains(&format!("╭─ {title}")), "missing {title}");
     }
     assert!(!screen.contains("MHz") && !screen.contains("_-CPU"));
+
+    // no power row: CPU, GPU and RAM take the whole metrics box, the process box stays
+    let boxes = app.layout(buf.area).boxes;
+    let rows = boxes.iter().map(|(m, r)| (*m, r.y, r.height)).collect::<Vec<_>>();
+    assert_eq!(rows, [(Metric::Cluster(0), 1, 18), (Metric::Gpu, 1, 18), (Metric::Ram, 1, 18)]);
+    assert!(!screen.contains("0.00W") && !screen.contains("ANE"), "{screen}");
+    assert!(proc_row(&buf, 0).starts_with("╭─ proc 3 "), "{}", proc_row(&buf, 0));
+    // POWER reads `-` for every process, without the note on own processes
+    for y in [2, 3, 4] {
+      let words = proc_row(&buf, y).split_whitespace().map(str::to_string).collect::<Vec<_>>();
+      assert_eq!(words[words.len() - 2], "-", "{words:?}");
+    }
+    assert!(!row(&buf, 49).contains("POWER"), "{}", row(&buf, 49));
+  }
+
+  #[test]
+  fn only_a_vm_drops_the_power_row_and_process_power() {
+    // processes sampled before the first metrics sample: the chip already tells a VM
+    for (vm, boxes, power, note) in [(false, 8, "1.50W", true), (true, 4, "-", false)] {
+      let soc = SocInfo { vm, ..test_soc() };
+      let app = &mut with_procs(App::from_parts(soc, Config::default()), varied_procs());
+      let buf = render_buffer(app, 200, 50);
+      assert_eq!(app.layout(buf.area).boxes.len(), boxes, "vm {vm}");
+      let words = proc_row(&buf, 2).split_whitespace().map(str::to_string).collect::<Vec<_>>();
+      assert_eq!((words[2].as_str(), words[8].as_str()), ("WindowServer", power));
+      assert_eq!(row(&buf, 49).contains("POWER: own processes only"), note);
+    }
   }
 
   #[test]
@@ -1350,9 +1566,11 @@ mod tests {
 
   #[test]
   fn fans_on_the_bottom_border_of_the_total_power_box() {
-    let cases: [(&[u32], &str); 3] = [
+    let cases: [(&[u32], &str); 5] = [
       (&[1200], "─ 1200 rpm ─╯"),
       (&[1200, 1300], "─ 1200/1300 rpm ─╯"),
+      (&[0, 1300], "─ 0/1300 rpm ─╯"),
+      (&[0, 0], "─ fans off ─╯"),
       (&[], "─────────────────────────╯"),
     ];
     for (rpms, end) in cases {
@@ -1395,6 +1613,7 @@ mod tests {
           ram_available: (7.19 * GIB) as u64,
           swap_total: if swap { 3 << 30 } else { 0 },
           swap_usage: if swap { (2.37 * GIB) as u64 } else { 0 },
+          ..Default::default()
         }
       })
     };
@@ -1426,6 +1645,42 @@ mod tests {
   }
 
   #[test]
+  fn ram_box_plots_the_pressure_in_the_color_of_its_level() {
+    use ratatui::style::Color::{Green, Red, Yellow};
+
+    // (RAM %, level, pressure %, color of the newest bar, whether it reaches the top); the last
+    // two rows have no reading, so the RAM in its load colors
+    let cases = [
+      (20, Some(0), Some(100), Green, true),
+      (20, None, Some(100), Green, true),
+      (20, Some(1), Some(100), Yellow, true),
+      (20, Some(2), Some(100), Red, true),
+      (100, Some(0), Some(1), Green, false),
+      (100, None, None, Red, true),
+      (20, Some(2), None, Green, false),
+    ];
+    for (ram, level, percent, color, top) in cases {
+      let mut app = test_app_with(|m| {
+        m.memory.ram_usage = m.memory.ram_total / 100 * ram;
+        m.memory.pressure_level = level;
+        m.memory.pressure_percent = percent;
+      });
+      let buf = render_buffer(&mut app, 330, 50);
+      let (_, r) = app.layout(buf.area).boxes.into_iter().find(|x| x.0 == Metric::Ram).unwrap();
+      assert_eq!(buf[(r.right() - 2, r.bottom() - 2)].fg, color);
+      assert_eq!(buf[(r.right() - 2, r.y + 1)].symbol() != " ", top);
+
+      // the gauge: as many of the 80 cells as the pressure or the RAM take, in the same color
+      app.cfg.view_type = ViewType::Gauge;
+      let buf = render_buffer(&mut app, 330, 50);
+      let cells = (r.x + 1..r.right() - 1).filter(|&x| buf[(x, r.y + 1)].symbol() != " ");
+      let share = percent.map_or(ram, u64::from);
+      assert_eq!(cells.count() as u64, (share * 80 + 50) / 100);
+      assert_eq!(buf[(r.x + 1, r.y + 1)].fg, color);
+    }
+  }
+
+  #[test]
   fn proc_table_renders_rows() {
     let mut app = app_with_procs(varied_procs());
     let buf = render_buffer(&mut app, 200, 50);
@@ -1436,17 +1691,20 @@ mod tests {
     assert!(title.starts_with("╭─ proc 3 ─ / filter ─ sort ───"), "{title}");
     let header = proc_row(&buf, 1);
     assert!(header.starts_with("│   PID NAME "), "{header}");
-    assert!(header.ends_with(" CPU% ↓    MEM   POWER   GPU% │"), "{header}");
+    assert!(header.ends_with(" TIME CPU% ↓    MEM   GPU%   POWER │"), "{header}");
 
     // sorted by CPU, descending; numbers right-aligned, a dash for a missing power reading
     let words = |y| proc_row(&buf, y).split_whitespace().map(str::to_string).collect::<Vec<_>>();
     assert_eq!(
       words(2),
-      ["│", "631", "WindowServer", "vlad", "25.0", "300M", "1.50W", "40.0", "│"]
+      ["│", "631", "WindowServer", "vlad", "2d05h", "25.0", "300M", "40.0", "1.50W", "│"]
     );
-    assert_eq!(words(3), ["│", "2301", "Safari", "vlad", "12.0", "1.5G", "0.80W", "5.0", "│"]);
-    assert_eq!(words(4), ["│", "1", "launchd", "root", "0.0", "20M", "-", "0.0", "│"]);
-    assert!(proc_row(&buf, 2).ends_with("  25.0   300M   1.50W   40.0 │"), "{}", proc_row(&buf, 2));
+    let safari = ["│", "2301", "Safari", "vlad", "12:34.00", "12.0", "1.5G", "5.0", "0.80W", "│"];
+    assert_eq!(words(3), safari);
+    let launchd = ["│", "1", "launchd", "root", "3:25:07", "0.0", "20M", "0.0", "-", "│"];
+    assert_eq!(words(4), launchd);
+    let window_server = proc_row(&buf, 2);
+    assert!(window_server.ends_with("   2d05h   25.0   300M   40.0   1.50W │"), "{window_server}");
 
     // load values on the gradient
     let cpu = x_of(&proc_row(&buf, 2), "25.0");
@@ -1486,12 +1744,12 @@ mod tests {
       assert!(app.handle_key(key(c)).is_continue());
     }
     let typing = title(&mut app, 200);
-    assert!(typing.starts_with("╭─ proc 1/3 ─ /saf█ ───") && !typing.contains("sort"), "{typing}");
+    assert!(typing.starts_with("╭─ proc 1/3 ─ / saf█ ───") && !typing.contains("sort"), "{typing}");
     assert!(!typing.contains("kill"), "{typing}");
     assert!(press(&mut app, KeyCode::Down).is_continue());
     let filtered = title(&mut app, 200);
     assert!(
-      filtered.starts_with("╭─ proc 1/3 ─ /saf ─ sort ───")
+      filtered.starts_with("╭─ proc 1/3 ─ / saf ─ sort ───")
         && filtered.ends_with(" info | finder | copy | kill ─╮")
     );
   }
@@ -1507,8 +1765,8 @@ mod tests {
 
     // sorted by CPU like the processes; `a`: Safari and launchd, whose missing power reading
     // makes the sum a lower bound
-    assert_eq!(words(2), ["│", "×1", "w", "25.0", "300M", "1.50W", "40.0", "│"]);
-    assert_eq!(words(3), ["│", "×2", "a", "12.0", "1.5G", "≥0.80W", "5.0", "│"]);
+    assert_eq!(words(2), ["│", "×1", "w", "2d05h", "25.0", "300M", "40.0", "1.50W", "│"]);
+    assert_eq!(words(3), ["│", "×2", "a", "3:37:41", "12.0", "1.5G", "5.0", "≥0.80W", "│"]);
     assert!(proc_row(&buf, 4).starts_with("│ ────"), "{}", proc_row(&buf, 4));
     assert_eq!(words(5)[1..3], ["631", "WindowServer"]);
     let total = x_of(&proc_row(&buf, 3), "×2");
@@ -1532,6 +1790,37 @@ mod tests {
       shown.starts_with("╰─ POWER: own processes only ─") && !shown.contains("631"),
       "{shown}"
     );
+  }
+
+  #[test]
+  fn the_name_column_has_the_arguments_of_own_processes() {
+    let (mut app, fake) = kill_app();
+    for (pid, args) in [(1, "no"), (631, "-daemon"), (2301, &format!("--a {}", "x".repeat(300)))] {
+      fake.0.borrow_mut().args.insert(pid, args.to_string());
+    }
+    assert!(press(&mut app, KeyCode::Esc).is_continue());
+    put_procs(&mut app, varied_procs());
+
+    let buf = render_buffer(&mut app, 200, 50);
+    let rows: Vec<String> = (0..50).map(|y| row(&buf, y)).collect();
+    let find = |name: &str| rows.iter().position(|row| row.contains(name)).unwrap();
+    let server = &rows[find("WindowServer")];
+    assert!(server.contains("WindowServer -daemon  "), "{server}");
+    let x = server[..server.find("-daemon").unwrap()].chars().count() as u16;
+    assert_eq!(buf[(x, find("WindowServer") as u16)].fg, theme::DIM);
+
+    // cut at the end of the column, and none for a process of another user
+    assert!(
+      rows[find("Safari")].contains("Safari --a xxx") && rows[find("Safari")].contains("x… ")
+    );
+    assert!(!rows[find("launchd")].contains("launchd no"));
+
+    // one read a row for all the frames of a sample
+    render_buffer(&mut app, 200, 50);
+    assert_eq!(fake.0.borrow().arg_reads, 2);
+    put_procs(&mut app, varied_procs());
+    render_buffer(&mut app, 200, 50);
+    assert_eq!(fake.0.borrow().arg_reads, 4);
   }
 
   /// `app_with_procs` of `varied_procs` with WindowServer selected, killing through a fake with
@@ -1604,6 +1893,118 @@ mod tests {
       OpenFile { fd: Some(3), kind: Kind::File, text: "/var/log/system.log".into(), mode: "r-" };
     fake.0.borrow_mut().files.insert(631, Ok(vec![cwd, log]));
     (app, fake)
+  }
+
+  #[test]
+  fn paused_overlay_holds_files_and_metrics_keep_updating() {
+    let (mut app, fake) = info_app();
+    assert!(app.handle_key(key('i')).is_continue());
+    assert!(app.handle_key(key(' ')).is_continue());
+    let before = proc_row(&render_buffer(&mut app, 200, 50), 1);
+    fake.0.borrow_mut().files.get_mut(&631).unwrap().as_mut().unwrap().clear();
+    let mut procs = varied_procs();
+    procs[1].cpu_pct = 99.0;
+    put_procs(&mut app, procs);
+    assert_eq!(proc_row(&render_buffer(&mut app, 200, 50), 1), before);
+    let metrics = Metrics { sys_power: 42.0, ..test_metrics() };
+    assert!(
+      app
+        .handle_event(
+          Event::Update { metrics: Box::new(metrics), procs: None },
+          &RwLock::new(TUI_MIN_MS)
+        )
+        .is_continue()
+    );
+    assert_eq!(app.sys_power.items[0], 42000);
+    assert!(app.handle_key(key('q')).is_continue());
+    assert_eq!(app.proc_view.selected().unwrap().cpu_pct, 99.0);
+    assert!(app.handle_key(key('i')).is_continue());
+    assert!(proc_row(&render_buffer(&mut app, 200, 50), 1).contains("0 fds"));
+    assert!(app.handle_key(key('/')).is_continue());
+    assert!(app.handle_key(key(' ')).is_continue());
+    assert!(app.proc_view.paused, "Space in a filter is text");
+    let mut term = Terminal::new(TestBackend::new(20, 20)).unwrap();
+    term.draw(|f| app.info.as_mut().unwrap().render(f, f.area(), true)).unwrap();
+    assert!(row(term.backend().buffer(), 19).contains("paused"));
+    assert!(press(&mut app, KeyCode::Esc).is_continue());
+    for width in [200, 60, 20] {
+      let mut term = Terminal::new(TestBackend::new(width, 20)).unwrap();
+      term.draw(|f| app.info.as_mut().unwrap().render(f, f.area(), true)).unwrap();
+      assert!(screen_text(term.backend().buffer()).contains("paused"));
+    }
+
+    assert!(app.handle_key(key(' ')).is_continue());
+    put_procs(&mut app, varied_procs());
+    assert!(!app.proc_view.paused);
+  }
+
+  #[test]
+  fn paused_rows_dim_exits_preserve_safe_actions_and_indicator_with_filters() {
+    let (mut app, fake) = info_app();
+    assert!(app.handle_key(key(' ')).is_continue());
+    let mut procs = varied_procs();
+    procs.retain(|p| p.pid != 631);
+    let mut new = procs[1].clone();
+    new.pid = 9000;
+    new.name = "new worker".into();
+    procs.push(new);
+    put_procs(&mut app, procs);
+    let buf = render_buffer(&mut app, 200, 50);
+    let exited = proc_row(&buf, 2);
+    assert!(exited.contains("WindowServer") && !exited.contains("(exited)"), "{exited}");
+    assert_eq!(exited.split_whitespace().filter(|s| *s == "-").count(), 5);
+    assert!(!screen_text(&buf).contains("new worker"));
+    let pid = &buf[(2, PROC_Y + 2)];
+    assert_eq!(pid.fg, ratatui::style::Color::Red);
+    assert!(pid.modifier.contains(Modifier::DIM));
+    assert!(!pid.modifier.contains(Modifier::REVERSED));
+    let name_x = exited[..exited.find("WindowServer").unwrap()].chars().count() as u16;
+    let name = &buf[(name_x, PROC_Y + 2)];
+    assert!(name.modifier.contains(Modifier::REVERSED));
+    assert!(!name.modifier.contains(Modifier::DIM));
+    assert_eq!(name.fg, theme::TEXT);
+    assert!(press(&mut app, KeyCode::Down).is_continue());
+    let dimmed = render_buffer(&mut app, 200, 50);
+    assert!(dimmed[(2, PROC_Y + 2)].modifier.contains(Modifier::DIM));
+    assert_ne!(dimmed[(2, PROC_Y + 2)].fg, ratatui::style::Color::Red);
+    let live_pid = &dimmed[(2, PROC_Y + 3)];
+    assert_eq!(live_pid.fg, theme::TEXT);
+    assert!(live_pid.modifier.contains(Modifier::REVERSED));
+    assert!(!live_pid.modifier.contains(Modifier::DIM));
+    assert!(press(&mut app, KeyCode::Up).is_continue());
+    for width in [200, 60, 30, 20, 12] {
+      let mut term = Terminal::new(TestBackend::new(width, 50)).unwrap();
+      term.draw(|f| app.render_proc_box(f, f.area())).unwrap();
+      let buf = term.backend().buffer();
+      let footer = row(buf, 49);
+      assert!(footer.contains("paused"), "{width}: {footer}");
+      let x = footer[..footer.find("paused").unwrap()].chars().count() as u16;
+      assert_eq!(buf[(x, 49)].fg, ratatui::style::Color::Yellow);
+      assert!(buf[(x, 49)].modifier.contains(Modifier::BOLD));
+    }
+
+    for c in ['i', 'k'] {
+      assert!(app.handle_key(key(c)).is_continue());
+    }
+
+    assert!(app.info.is_none() && !app.kill.is_open() && fake.calls().is_empty());
+    assert!(app.handle_key(key('c')).is_continue());
+    assert_eq!(fake.0.borrow().copied, [WINDOW_SERVER]);
+    let footer = row(&render_buffer(&mut app, 200, 50), 49);
+    assert!(footer.contains("copied") && footer.contains("paused"));
+    for c in "/this is a very long filter".chars() {
+      assert!(app.handle_key(key(c)).is_continue());
+    }
+
+    assert!(app.handle_key(key(' ')).is_continue());
+    assert!(app.proc_view.paused && app.proc_view.filter().ends_with(' '));
+    assert!(row(&render_buffer(&mut app, 30, 50), 49).contains("paused"));
+    assert!(press(&mut app, KeyCode::Enter).is_continue());
+    assert!(app.handle_key(key('?')).is_continue());
+    assert!(app.handle_key(key(' ')).is_continue() && app.proc_view.paused);
+    assert!(press(&mut app, KeyCode::Esc).is_continue());
+    render_buffer(&mut app, 60, 12);
+    assert!(!app.proc_view.paused);
   }
 
   #[test]
@@ -1684,7 +2085,7 @@ mod tests {
     // typed into its filter `?` is text
     assert!(app.handle_key(key('/')).is_continue() && app.handle_key(key('?')).is_continue());
     assert!(app.help.is_none());
-    assert!(proc_row(&render_buffer(&mut app, 200, 50), 2).starts_with("├─ /?█ "));
+    assert!(proc_row(&render_buffer(&mut app, 200, 50), 2).starts_with("├─ / ?█ "));
   }
 
   #[test]
@@ -1695,7 +2096,7 @@ mod tests {
     // typed into its filter `q` is text
     assert!(app.handle_key(key('/')).is_continue() && app.handle_key(key('q')).is_continue());
     assert!(press(&mut app, KeyCode::Enter).is_continue());
-    assert!(row(&mut app, 2).starts_with("├─ /q ───"), "{}", row(&mut app, 2));
+    assert!(row(&mut app, 2).starts_with("├─ / q ───"), "{}", row(&mut app, 2));
     // then it closes the overlay, with the filter set too
     assert!(app.handle_key(key('q')).is_continue());
     assert!(app.info.is_none());
@@ -1774,50 +2175,66 @@ mod tests {
   fn a_sample_started_before_a_hide_and_show_never_reaches_the_list() {
     let mut app = test_app();
     render_buffer(&mut app, 200, 50);
-
-    // a sampler that reports each sample as it starts and finishes it only when released
-    let (started_tx, started) = mpsc::channel();
-    let (release, gate) = mpsc::channel::<()>();
-    let gate = Arc::new(Mutex::new(gate));
-    let new_sampler = move || {
-      let (started_tx, gate) = (started_tx.clone(), gate.clone());
-      move || {
-        let _ = started_tx.send(());
-        let _ = gate.lock().unwrap().recv();
-        test_procs()
-      }
-    };
-    let (tx, rx) = mpsc::channel();
-    let msec = Arc::new(RwLock::new(TUI_MIN_MS));
-    run_procs_thread(tx, msec.clone(), app.procs_shown.clone(), new_sampler);
-
-    let timeout = Duration::from_secs(5);
-    // Lets the next sample of the process thread run to its end.
-    let finish_sample = || {
-      started.recv_timeout(timeout).expect("no sample started");
-      release.send(()).unwrap();
-    };
-    // Hands the next event of the process thread to the app.
-    let take_event = |app: &mut App| {
-      let event = rx.recv_timeout(timeout).expect("no process sample");
-      assert!(app.handle_event(event, &msec).is_continue());
+    let msec = RwLock::new(app.cfg.interval());
+    let update = |showing| Event::Update {
+      metrics: Box::new(test_metrics()),
+      procs: Some((showing, test_procs())),
     };
 
-    // the baseline, then a sample that runs while the panel is hidden and shown again
-    finish_sample();
-    started.recv_timeout(timeout).expect("no sample started");
+    // a sample started in this showing arrives after the panel was hidden and shown again
+    let stale = app.procs_shown.showing().unwrap();
     render_buffer(&mut app, 60, 12);
     render_buffer(&mut app, 200, 50);
     assert!(app.procs_visible());
-    release.send(()).unwrap();
-    take_event(&mut app);
+    assert!(app.handle_event(update(stale), &msec).is_continue());
     assert_eq!(app.proc_view.procs(), None, "a stale sample reached the list");
     assert!(render_to_string(&mut app, 200, 50).contains("collecting…"));
 
-    // the new showing: its own baseline, then its first sample fills the list
-    finish_sample();
-    finish_sample();
-    take_event(&mut app);
+    // a sample of the new showing fills the list
+    let showing = app.procs_shown.showing().unwrap();
+    assert!(app.handle_event(update(showing), &msec).is_continue());
     assert_eq!(app.proc_view.procs(), Some(test_procs().as_slice()));
+  }
+
+  #[test]
+  fn processes_join_ticks_at_least_250_ms_apart() {
+    for (msec, every) in [(100, 3), (150, 2), (250, 1), (1000, 1)] {
+      let interval = Duration::from_millis(msec);
+      let baseline = Instant::now();
+      let (mut tick, mut last, mut joined) = (baseline, baseline, vec![]);
+      for n in 1..=12 {
+        tick = crate::next_tick(tick, interval, tick);
+        if procs_due(last, tick) {
+          last = tick;
+          joined.push(n);
+        }
+      }
+
+      assert_eq!(joined, (1..=12).filter(|n| n % every == 0).collect::<Vec<_>>(), "{msec}");
+    }
+  }
+
+  #[test]
+  fn wait_change_returns_on_a_change_of_showing_or_interval_and_else_at_the_deadline() {
+    let (shown, msec) = (ProcsShown::default(), RwLock::new(1000));
+    let far = Instant::now() + Duration::from_secs(5);
+
+    // a hide with a show right after it: the new showing, at once
+    shown.set(true);
+    let first = shown.showing();
+    shown.set(false);
+    shown.set(true);
+    assert_ne!(shown.showing(), first);
+    assert_eq!(shown.wait_change(first, &msec, 1000, far), shown.showing());
+
+    // a new interval: at once
+    shown.set_interval(&msec, 100);
+    assert_eq!(shown.wait_change(shown.showing(), &msec, 1000, far), shown.showing());
+    assert!(Instant::now() < far - Duration::from_secs(4));
+
+    // no change: at the deadline
+    let deadline = Instant::now() + Duration::from_millis(50);
+    assert_eq!(shown.wait_change(shown.showing(), &msec, 100, deadline), shown.showing());
+    assert!(Instant::now() >= deadline);
   }
 }

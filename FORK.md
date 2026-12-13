@@ -17,7 +17,7 @@ If you are looking for `macmon` the tool rather than this app, use upstream:
 
 ## What the fork adds
 
-### 1. A C ABI over the sampler — `ffi/` (267 production lines)
+### 1. A C ABI over the sampler — `ffi/` (293 production lines)
 
 `macmon-ffi` is a workspace member (`publish = false`) built as an `rlib` + `staticlib`, with a plain C
 header at [`ffi/include/macmon.h`](ffi/include/macmon.h). It returns each sample as the same JSON the
@@ -31,7 +31,7 @@ instead of two.
 This is roadmap item 4, done as far as the app needed it. The remaining part of that item — packaging the
 dylib and an `XCFramework` — is not done; the app links the staticlib directly.
 
-### 2. The menu bar app — `macos/` (1,319 production lines, 550 test lines)
+### 2. The menu bar app — `macos/` (1,376 production lines, 596 test lines)
 
 A SwiftPM package: `MacmonCore` (the model, testable without a screen), `MacmonApp` (the status item and
 panel), and `CMacmon`, the clang shim that carries the C header into Swift. SwiftUI for the panel, AppKit
@@ -120,8 +120,16 @@ git merge upstream/main                      # or rebase, then build and test
 
 The app, `ffi/` and `macos/` are fork-only and never conflict. The files both sides touch — `readme.md`,
 `Cargo.toml`, `Makefile`, `docs/roadmap.md`, `agents.md`, `src/metrics.rs`, `src/sources.rs`,
-`src/app/serve.rs` — are where a merge will need a look, most of all this `readme.md`, which now leads
-with the app.
+`src/procs.rs`, `src/app/serve.rs`, the TUI's imports of `procs` — are where a merge will need a look,
+most of all this `readme.md`, which now leads with the app. Two carry real deltas rather than wording:
+`src/sources.rs` (memory availability, device strings that cannot overrun a buffer) and
+`src/procs.rs`, which this fork moved out of the app behind the `procs` feature and which upstream
+keeps growing — resolve by taking upstream's file and re-applying the move, not the other way round.
+Upstream's sampler takes the GPU watts per tick; the C ABI feeds them in through
+`macmon_procs_gpu_watts`, since its two samplers are separate objects.
+
+Synced to upstream `v0.12.2` on 2026-12-13: 46 upstream commits over 13 conflicts, all resolved by
+keeping upstream's code and re-applying this fork's deltas.
 
 After any sync: `make check`, `make test`, `make macapp-test`, then run it (`make macapp-run`) and read
 the panel — the numbers come from live counters, so a green build is not proof the app still shows the

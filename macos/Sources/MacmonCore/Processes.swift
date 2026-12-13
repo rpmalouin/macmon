@@ -31,10 +31,15 @@ public final class ProcessSampler {
 
   /// Sample every process and decode the busiest `topN`, busiest first; 0 is every process.
   ///
+  /// `gpuWatts` is the current metrics sample's GPU power, which the C side shares between the
+  /// processes by their GPU time; without it every process's GPU share reads zero, and `power_w`
+  /// loses the GPU part of POWER.
+  ///
   /// CPU and power are rates since the previous call, so a sampler's first call reports them as
   /// zero: call `warmUp()` once after creating it rather than publishing those zeros.
-  public func next(topN: Int = 0) throws -> [Process] {
+  public func next(topN: Int = 0, gpuWatts: Double = 0) throws -> [Process] {
     guard let handle else { throw MacmonError(message: "process sampler is not alive") }
+    macmon_procs_gpu_watts(handle, Float(max(0, gpuWatts)))
     guard let raw = macmon_procs_next(handle, UInt32(max(0, topN))) else {
       throw MacmonError(message: Self.lastError())
     }

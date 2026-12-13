@@ -19,7 +19,7 @@ test:
 
 build:
 	cargo build $(CARGO_FLAGS) --workspace
-	ls -lh target/release/$(shell basename $(CURDIR))
+	ls -lh target/release/macmon
 
 update:
 	cargo upgrade -i

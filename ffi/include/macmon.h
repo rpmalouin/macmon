@@ -55,6 +55,10 @@ void macmon_sampler_free(void *sampler);
  * metrics sampler above, it belongs to the thread that created it. */
 void *macmon_procs_new(void);
 
+/* Set the GPU watts the next sample shares between processes: the metrics sample's `gpu_power`,
+ * which comes from the other sampler. Without it every process's GPU share is zero. */
+void macmon_procs_gpu_watts(void *sampler, float gpu_w);
+
 /* Sample every process and return the busiest `top_n` as a JSON array, to be released with
  * macmon_free(). Each row carries `pid`, `name`, `user`, `cpu_pct` (100% is one busy core, as in
  * Activity Monitor), `mem_bytes`, `power_w` and `gpu_pct`.

@@ -12,12 +12,16 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 mod config;
 mod fds;
 mod find_clpc;
+mod query;
 mod serve;
 mod stress;
 mod tui;
 
 use macmon::diagnostics::print_debug;
+use macmon::procs::ProcSampler;
 use macmon::{Metrics, Sampler};
+use query::Query;
+use serde_json::{Number, Value};
 use tui::App;
 
 // JSON output keeps the v0.7 field names as deprecated aliases.
@@ -32,14 +36,30 @@ struct JsonMetrics<'a> {
 }
 
 #[allow(deprecated)]
-fn metrics_to_json_value(metrics: &Metrics) -> Result<serde_json::Value, serde_json::Error> {
-  serde_json::to_value(JsonMetrics {
+fn metrics_to_json_value(metrics: &Metrics) -> Result<Value, serde_json::Error> {
+  let mut value = serde_json::to_value(JsonMetrics {
     metrics,
     cpu_usage_pct: metrics.cpu_scaled_ratio,
     ecpu_usage: (metrics.ecpu_freq_mhz, metrics.ecpu_scaled_ratio),
     pcpu_usage: (metrics.pcpu_freq_mhz, metrics.pcpu_scaled_ratio),
     gpu_usage: (metrics.gpu_freq_mhz, metrics.gpu_scaled_ratio),
-  })
+  })?;
+  round_floats(&mut value);
+  Ok(value)
+}
+
+fn round_floats(value: &mut Value) {
+  match value {
+    Value::Number(n) => {
+      let rounded = n.as_f64().filter(|_| n.is_f64()).map(|x| (x * 1e6).round() / 1e6);
+      if let Some(x) = rounded.and_then(Number::from_f64) {
+        *n = x;
+      }
+    }
+    Value::Array(values) => values.iter_mut().for_each(round_floats),
+    Value::Object(values) => values.values_mut().for_each(round_floats),
+    _ => {}
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -80,13 +100,22 @@ enum Commands {
     #[arg(short, long, default_value_t = 9090)]
     port: u16,
 
-    /// Install as a launchd service (auto-start on login)
+    /// Install as a LaunchDaemon that starts at boot (needs sudo)
     #[arg(long, default_value_t = false)]
     install: bool,
 
-    /// Uninstall the launchd service
+    /// Uninstall the launchd service, daemon or agent
     #[arg(long, default_value_t = false)]
     uninstall: bool,
+
+    /// With --install: a LaunchAgent that starts at login instead, no sudo
+    #[arg(long, default_value_t = false, requires = "install")]
+    agent: bool,
+
+    /// Export the processes that match QUERY, the TUI filter (`/`), to /metrics: `gpu:>0`,
+    /// `llama-server`, or "" for all. Their names and pids go to anyone who can reach the port
+    #[arg(long, value_name = "QUERY", value_parser = process_query)]
+    processes: Option<String>,
   },
 
   /// Print debug information
@@ -129,8 +158,21 @@ struct Cli {
   command: Option<Commands>,
 
   /// Update interval in milliseconds
-  #[arg(short, long, global = true, default_value_t = 1000)]
+  #[arg(short, long, global = true, default_value_t = DEFAULT_INTERVAL)]
   interval: u32,
+}
+
+/// Update interval in milliseconds without `--interval`.
+const DEFAULT_INTERVAL: u32 = 1000;
+
+/// A `--processes` query without a word that has a known key and a bad value, which the filter
+/// would leave out, so that `gpu:>oops` exports every process.
+fn process_query(text: &str) -> Result<String, String> {
+  let mut words = text.split(',').flat_map(str::split_whitespace);
+  match words.find(|x| query::is_bad(x)) {
+    Some(word) => Err(format!("`{word}` is not a valid filter word")),
+    None => Ok(text.to_string()),
+  }
 }
 
 fn clock(seconds: u64) -> String {
@@ -239,6 +281,25 @@ fn run_stress(
   result
 }
 
+/// The first tick of the nonzero `interval` after `sampled_at` that is still ahead of `now`. The
+/// schedule stays anchored, so wake-up delays don't accumulate as drift, and an overrun skips the
+/// missed ticks instead of sampling again at once.
+fn next_tick(sampled_at: Instant, interval: Duration, now: Instant) -> Instant {
+  let mut tick = sampled_at + interval;
+  while tick <= now {
+    tick += interval;
+  }
+
+  tick
+}
+
+/// Sleeps until the `next_tick` after `sampled_at` and moves `sampled_at` to it.
+fn wait_until_scheduled_sample(sampled_at: &mut Instant, interval: Duration) {
+  let now = Instant::now();
+  *sampled_at = next_tick(*sampled_at, interval, now);
+  thread::sleep(*sampled_at - now);
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
   let args = Cli::parse();
 
@@ -247,12 +308,15 @@ fn main() -> Result<(), Box<dyn Error>> {
       // Debug override: require CLPC CPU/GPU/ANE counters without fallback.
       let force_clpc = std::env::var("MACMON_FORCE_CLPC").is_ok_and(|x| x == "1");
       let mut sampler = if force_clpc { Sampler::with_clpc()? } else { Sampler::new()? };
+      let interval = Duration::from_millis(args.interval.max(100).into());
+      let mut sampled_at = Instant::now();
       let mut counter = 0u32;
 
       let soc_info_val = if *soc_info { Some(sampler.get_soc_info().clone()) } else { None };
 
       loop {
-        let doc = sampler.get_metrics(args.interval.max(100))?;
+        wait_until_scheduled_sample(&mut sampled_at, interval);
+        let doc = sampler.get_metrics_now()?;
 
         let mut doc = metrics_to_json_value(&doc)?;
         if let Some(ref soc) = soc_info_val {
@@ -269,12 +333,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
       }
     }
-    Some(Commands::Serve { host, port, install, uninstall }) => {
-      if *install || *uninstall {
-        serve::launchd(host, *port, *install)?;
-        return Ok(());
+    Some(Commands::Serve { host, port, install, uninstall, agent, processes }) => {
+      if *install && *agent {
+        return serve::install_agent(host, *port, args.interval, processes.as_deref());
       }
+
+      if *install {
+        return serve::install_daemon(host, *port, args.interval, processes.as_deref());
+      }
+
+      if *uninstall {
+        return serve::uninstall();
+      }
+
       let mut sampler = Sampler::new()?;
+      let mut sampled_at = Instant::now();
+      let interval = Duration::from_millis(args.interval.max(100).into());
       let soc = Arc::new(sampler.get_soc_info().clone());
       let shared: serve::SharedMetrics = Arc::new(RwLock::new(None));
 
@@ -285,12 +359,21 @@ fn main() -> Result<(), Box<dyn Error>> {
       thread::spawn(move || {
         if let Err(e) = serve::run(&host, port, shared_http, soc_http) {
           eprintln!("server error: {e}");
+          std::process::exit(1); // without HTTP there is nothing to run for; launchd retries
         }
       });
 
+      // processes only with `--processes`, sampled right after the metrics
+      let mut procs = processes.as_deref().map(|x| (Query::parse(x), ProcSampler::new()));
       loop {
-        match sampler.get_metrics(args.interval.max(100)) {
-          Ok(m) => *shared.write().unwrap() = Some(m),
+        wait_until_scheduled_sample(&mut sampled_at, interval);
+        match sampler.get_metrics_now() {
+          Ok(m) => {
+            let rows = procs.as_mut().map_or(vec![], |(query, procs)| {
+              procs.sample(m.gpu_power).into_iter().filter(|p| query.matches(p)).collect()
+            });
+            *shared.write().unwrap() = Some((m, rows));
+          }
           Err(e) => eprintln!("sampling error: {e}"),
         }
       }
@@ -321,9 +404,69 @@ mod tests {
   use super::*;
 
   #[test]
+  fn json_rounds_floats_and_legacy_aliases() {
+    let metrics = Metrics {
+      cpu_scaled_ratio: 0.8613838,
+      gpu_scaled_ratio: 0.000123456,
+      gpu_freq_mhz: 123,
+      ..Default::default()
+    };
+    let value = metrics_to_json_value(&metrics).unwrap();
+    assert_eq!(value["cpu_scaled_ratio"], 0.861384);
+    assert_eq!(value["cpu_usage_pct"], 0.861384);
+    assert_eq!(value["gpu_usage"], serde_json::json!([123, 0.000123]));
+  }
+
+  #[test]
+  fn scheduled_sampling_uses_current_intervals_without_shifting_deadlines() {
+    let mut sampled_at = Instant::now();
+    for interval in [20, 20, 40, 10].map(Duration::from_millis) {
+      let previous = sampled_at;
+      wait_until_scheduled_sample(&mut sampled_at, interval);
+      assert!(Instant::now() >= sampled_at);
+      assert!(sampled_at >= previous + interval);
+      assert_eq!(sampled_at.duration_since(previous).as_nanos() % interval.as_nanos(), 0);
+    }
+  }
+
+  #[test]
+  fn scheduled_sampling_skips_missed_ticks_and_waits_for_the_next() {
+    let interval = Duration::from_millis(20);
+    let origin = Instant::now();
+    let mut sampled_at = origin;
+    for delay in [55, 75, 0].map(Duration::from_millis) {
+      thread::sleep(delay);
+      let before_wait = Instant::now();
+      wait_until_scheduled_sample(&mut sampled_at, interval);
+      assert!(sampled_at > before_wait);
+      assert!(Instant::now() >= sampled_at);
+      assert_eq!(sampled_at.duration_since(origin).as_nanos() % interval.as_nanos(), 0);
+    }
+  }
+
+  #[test]
   fn zero_duration_ane_and_all_skip_warmup() {
     for mode in [StressMode::Ane, StressMode::All] {
       run_stress(mode, None, Some(0), None).unwrap();
+    }
+  }
+
+  #[test]
+  fn agent_needs_install() {
+    assert!(Cli::try_parse_from(["macmon", "serve", "--install", "--agent"]).is_ok());
+    assert!(Cli::try_parse_from(["macmon", "serve", "--agent"]).is_err());
+    assert!(Cli::try_parse_from(["macmon", "serve", "--uninstall", "--agent"]).is_err());
+  }
+
+  #[test]
+  fn serve_takes_a_process_query() {
+    let cli = Cli::try_parse_from(["macmon", "serve", "--processes", "gpu:>0", "--install"]);
+    let Some(Commands::Serve { processes, .. }) = cli.unwrap().command else { panic!() };
+    assert_eq!(processes.as_deref(), Some("gpu:>0"));
+
+    // a bad word would drop out of the query and widen it
+    for query in ["gpu:>oops", "chrome, port:x", "!mem:1q"] {
+      assert!(Cli::try_parse_from(["macmon", "serve", "--processes", query]).is_err(), "{query}");
     }
   }
 

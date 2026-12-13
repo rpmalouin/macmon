@@ -195,22 +195,48 @@ struct ProcRow<'a> {
 /// The process sampler behind `sampler`.
 ///
 /// # Safety
+/// The process sampler and the GPU watts its next sample shares between processes.
+///
+/// The watts come from the metrics sample, which is a separate sampler: a caller that sets none
+/// gets zero GPU share rather than a guessed figure.
+struct Procs {
+  sampler: ProcSampler,
+  gpu_w: f32,
+}
+
+/// Set the GPU watts the next sample shares between processes.
+///
+/// Pass the current metrics sample's GPU power: without it every process's GPU share is zero. A
+/// value that is not a positive number is read as none.
+///
+/// # Safety
 ///
 /// `sampler` must be null or a pointer returned by [`macmon_procs_new`] that has not been freed.
-unsafe fn as_procs<'a>(sampler: *mut c_void) -> Option<&'a mut ProcSampler> {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn macmon_procs_gpu_watts(sampler: *mut c_void, gpu_w: f32) {
+  let Some(procs) = (unsafe { as_procs(sampler) }) else {
+    return;
+  };
+
+  procs.gpu_w = if gpu_w.is_finite() && gpu_w > 0.0 { gpu_w } else { 0.0 };
+}
+
+///
+/// `sampler` must be null or a pointer returned by [`macmon_procs_new`] that has not been freed.
+unsafe fn as_procs<'a>(sampler: *mut c_void) -> Option<&'a mut Procs> {
   if sampler.is_null() {
     set_error("process sampler is null");
     return None;
   }
 
-  Some(unsafe { &mut *sampler.cast::<ProcSampler>() })
+  Some(unsafe { &mut *sampler.cast::<Procs>() })
 }
 
 /// Create a process sampler, or return null with the reason in [`macmon_last_error`].
 #[unsafe(no_mangle)]
 pub extern "C" fn macmon_procs_new() -> *mut c_void {
   clear_error();
-  Box::into_raw(Box::new(ProcSampler::new())).cast()
+  Box::into_raw(Box::new(Procs { sampler: ProcSampler::new(), gpu_w: 0.0 })).cast()
 }
 
 /// Sample every process and return the busiest `top_n` as a JSON array, to be released with
@@ -227,7 +253,7 @@ pub unsafe extern "C" fn macmon_procs_next(sampler: *mut c_void, top_n: u32) -> 
     return ptr::null_mut();
   };
 
-  let mut processes = sampler.sample();
+  let mut processes = sampler.sampler.sample(sampler.gpu_w);
   processes.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
   if top_n > 0 {
     processes.truncate(top_n as usize);
@@ -241,7 +267,7 @@ pub unsafe extern "C" fn macmon_procs_next(sampler: *mut c_void, top_n: u32) -> 
       user: &process.user,
       cpu_pct: process.cpu_pct,
       mem_bytes: process.mem_bytes,
-      power_w: process.power_w,
+      power_w: process.power_w(),
       gpu_pct: process.gpu_pct,
     })
     .collect();
@@ -261,7 +287,7 @@ pub unsafe extern "C" fn macmon_procs_free(sampler: *mut c_void) {
     return;
   }
 
-  unsafe { drop(Box::from_raw(sampler.cast::<ProcSampler>())) };
+  unsafe { drop(Box::from_raw(sampler.cast::<Procs>())) };
   clear_error();
 }
 

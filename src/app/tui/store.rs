@@ -127,7 +127,8 @@ impl PowerStore {
   }
 }
 
-/// Latest RAM / SWAP usage with the RAM usage history (bytes, newest first).
+/// Latest RAM / SWAP usage and memory pressure with the history of the pressure (percent, newest
+/// first), or of the RAM usage (bytes) without a reading.
 #[derive(Debug, Default)]
 pub(super) struct MemoryStore {
   pub(super) items: Vec<u64>,
@@ -135,17 +136,21 @@ pub(super) struct MemoryStore {
   pub(super) ram_total: u64,
   pub(super) swap_usage: u64,
   pub(super) swap_total: u64,
+  pub(super) pressure_level: Option<u8>,
+  pub(super) pressure_percent: Option<u8>,
 }
 
 impl MemoryStore {
   pub(super) fn push(&mut self, value: MemMetrics) {
-    self.items.insert(0, value.ram_usage);
+    self.items.insert(0, value.pressure_percent.map_or(value.ram_usage, u64::from));
     self.items.truncate(HISTORY_LEN);
 
     self.ram_usage = value.ram_usage;
     self.ram_total = value.ram_total;
     self.swap_usage = value.swap_usage;
     self.swap_total = value.swap_total;
+    self.pressure_level = value.pressure_level;
+    self.pressure_percent = value.pressure_percent;
   }
 }
 
@@ -198,11 +203,17 @@ impl FanStore {
     self.items = value;
   }
 
-  /// `1200 rpm`, `1200/1300 rpm` with several fans; empty without fans.
+  /// `1200 rpm`, `1200/1300 rpm` with several fans, `fans off` when none spins; empty without
+  /// fans.
   pub(super) fn label(&self) -> String {
     if self.items.is_empty() {
       return String::new();
     }
+
+    if self.items.iter().all(|fan| fan.rpm == 0) {
+      return "fans off".to_string();
+    }
+
     let rpms: Vec<String> = self.items.iter().map(|fan| fan.rpm.to_string()).collect();
     format!("{} rpm", rpms.join("/"))
   }
@@ -265,8 +276,7 @@ mod tests {
         ram_total: 100,
         ram_usage: i as u64,
         ram_available: 100 - i as u64,
-        swap_total: 0,
-        swap_usage: 0,
+        ..Default::default()
       });
       temp.push(Some(i as f32 + 1.0));
     }

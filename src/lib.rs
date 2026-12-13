@@ -28,6 +28,11 @@
 //! }
 //! ```
 //!
+//! To schedule samples yourself, call [`Sampler::get_metrics_now`] at each
+//! tick. It reads the hardware immediately and measures counter changes since
+//! the previous sample from either method, or since sampler initialization on
+//! the first call.
+//!
 //! To keep an application thread responsive, create the sampler inside a
 //! dedicated worker thread and send completed metrics through a channel:
 //!
@@ -75,6 +80,7 @@ mod clpc;
 #[cfg(feature = "app")]
 #[doc(hidden)]
 pub mod diagnostics;
+mod fallback;
 #[doc(hidden)]
 pub mod metrics;
 /// Per-process usage, behind the `procs` feature: libproc for the user's own processes, `ps` for
