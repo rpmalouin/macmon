@@ -65,6 +65,10 @@ rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$bin" "$bundle/Contents/MacOS/$app_name"
 cp macos/Resources/Info.plist "$bundle/Contents/Info.plist"
+# The bundle carries the crate's version, so the CLI, the library and the app cannot drift:
+# one number from Cargo.toml, stamped at assembly time.
+version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+plutil -replace CFBundleShortVersionString -string "$version" "$bundle/Contents/Info.plist"
 if [ -f macos/Resources/Macmon.icns ]; then
   cp macos/Resources/Macmon.icns "$bundle/Contents/Resources/$app_name.icns"
 else

@@ -14,7 +14,7 @@ sampler: a status item and a panel, with no sudo, no privileged helper and no da
 [FORK.md](FORK.md) covers what diverges from upstream, why, and how the two are kept in step.
 
 <div align="center">
-  <img src="docs/app.png" alt="the macmon panel: CPU and GPU, power rails, memory with the kernel's pressure, temperatures and the busiest processes" width="308">
+  <img src="docs/app.png" alt="the macmon panel: CPU and GPU, power rails, memory with the kernel's pressure, temperatures and the busiest processes" width="326">
 </div>
 
 ## 🖥️ The app
@@ -27,7 +27,7 @@ click. It shows the same numbers the terminal UI shows, from the same sampler, s
 - **GPU** — usage and frequency
 - **History** — the last minute of CPU and GPU usage as a chart, with a gap where the machine stopped
   reporting (sleep, a closed lid) rather than a line across it
-- **Power** — CPU, GPU, ANE, DRAM, GPU RAM, their total, and the machine's total system power
+- **Power** — CPU, GPU, ANE, DRAM, their total, and the machine's total system power
 - **Memory** — used / total and its percentage, then what is still available, then the kernel's memory
   pressure, then swap
 - **Temperature** — CPU and GPU in °C, and each fan in rpm

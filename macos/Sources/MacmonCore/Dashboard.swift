@@ -122,9 +122,11 @@ public struct Dashboard: Equatable {
   /// Power rails, all of them or none: every rail at zero means the counters are missing, not that
   /// the machine drew nothing.
   static func power(_ sample: Sample) -> DashboardSection? {
+    // No GPU RAM rail: macOS 27 exposes no source for it, so the row printed a permanent 0.00.
+    // `gpu_ram_power` stays in the JSON, where upstream keeps it for compatibility.
     let rails = [
       ("CPU", sample.cpuPower), ("GPU", sample.gpuPower), ("ANE", sample.anePower),
-      ("DRAM", sample.ramPower), ("GPU RAM", sample.gpuRamPower),
+      ("DRAM", sample.ramPower),
     ]
     let total = sample.allPower
     let system = sample.sysPower

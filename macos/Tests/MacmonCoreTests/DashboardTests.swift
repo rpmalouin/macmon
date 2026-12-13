@@ -18,7 +18,7 @@ final class DashboardTests: XCTestCase {
     XCTAssertNil(Dashboard.power(Sample.fixture(allPower: 0, sysPower: 0, gpuRamPower: 0)))
 
     let withPower = Dashboard.power(Sample.fixture(cpuPower: 1.92, allPower: 2.09))?.rows.map(\.label)
-    XCTAssertEqual(withPower, ["CPU", "GPU", "ANE", "DRAM", "GPU RAM", "Total"])
+    XCTAssertEqual(withPower, ["CPU", "GPU", "ANE", "DRAM", "Total"])
   }
 
   func testGpuSectionNeedsOneGpuCounter() {
