@@ -59,6 +59,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     monitor.start()
     refresh()
+
+    // MACMON_APP_DEBUG_MONITOR=1 runs the panel's button without a click, to check that the app
+    // opens without eyes on the menu bar.
+    if ProcessInfo.processInfo.environment["MACMON_APP_DEBUG_MONITOR"] != nil {
+      panel.openSystemMonitor()
+    }
   }
 
   func applicationWillTerminate(_ notification: Notification) {

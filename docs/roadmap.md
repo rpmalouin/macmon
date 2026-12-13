@@ -84,6 +84,9 @@ POWER does today.
       pressure from a resident model. `libc_memory` reports it (`libc_ram` stays for its older callers),
       `macmon pipe` and the C ABI carry it, and the app's menu bar dot is judged on it: under 5% available
       is heavy and under 10% moderate, against 15-16% on this machine with the local model loaded.
+- [x] **15. Open the system monitor from the panel.** A button in the panel's bottom row that brings
+      Activity Monitor to the front (`NSWorkspace`, no child process), in the menu bar app only.
+      Plan: [docs/plans/completed/20261213-open-system-monitor.md](plans/completed/20261213-open-system-monitor.md).
 
 Later, only on request: automatic grouping of an app's processes (filter terms with totals
 cover the known-app case), per-process network (only `nettop` has it without root), history

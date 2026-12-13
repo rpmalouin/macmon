@@ -10,6 +10,20 @@ final class PanelModel {
   var failure: String?
   /// What the panel shows; the right-click menu writes it.
   var preferences = Preferences()
+
+  /// Bring the system monitor to the front, starting it when it isn't running.
+  ///
+  /// Launch Services answers by bundle identifier, so a bundle that moved still opens; the path is
+  /// the fallback for a machine where the lookup fails. Opening activates the running copy rather
+  /// than starting a second one.
+  func openSystemMonitor() {
+    let url =
+      NSWorkspace.shared.urlForApplication(withBundleIdentifier: SystemMonitor.bundleIdentifier)
+      ?? URL(fileURLWithPath: SystemMonitor.fallbackPath)
+    NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) {
+      _, _ in
+    }
+  }
 }
 
 /// The panel behind the status item.
@@ -48,6 +62,8 @@ struct DashboardView: View {
 
       Divider()
       HStack {
+        Button("Activity Monitor") { model.openSystemMonitor() }
+          .font(.system(size: 10))
         Button("Quit") { NSApplication.shared.terminate(nil) }
           .font(.system(size: 10))
         Spacer()
