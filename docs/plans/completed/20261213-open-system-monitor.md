@@ -38,6 +38,6 @@ production lines (`make loc REF=origin/main`).
 runs the same function the button calls, so the behaviour was checked without a click: Activity
 Monitor came to the front and no third copy started with two already running. What a headless render
 cannot check is the label itself — `ImageRenderer` draws a SwiftUI `Button` as the no-entry glyph, as
-it already did for Quit — and the click and the popover's auto-close were not exercised, because the
-UI driver (cua-driver) was unavailable on this Mac: the popover needs a real click to prove the last
-two. `codex review` is not installed here, so the diff was self-reviewed.
+it already did for Quit. The click itself was checked by hand on the installed app on 2026-12-13: it
+brought Activity Monitor to the front and the panel closed. `codex review` is not installed here, so
+the diff was self-reviewed.
