@@ -31,7 +31,7 @@ instead of two.
 This is roadmap item 4, done as far as the app needed it. The remaining part of that item — packaging the
 dylib and an `XCFramework` — is not done; the app links the staticlib directly.
 
-### 2. The menu bar app — `macos/` (1,376 production lines, 596 test lines)
+### 2. The menu bar app — `macos/` (1,431 production lines, 652 test lines)
 
 A SwiftPM package: `MacmonCore` (the model, testable without a screen), `MacmonApp` (the status item and
 panel), and `CMacmon`, the clang shim that carries the C header into Swift. SwiftUI for the panel, AppKit

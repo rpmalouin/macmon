@@ -22,16 +22,45 @@ public struct Sample: Decodable, Equatable {
     public let ramAvailable: UInt64
     public let swapTotal: UInt64
     public let swapUsage: UInt64
+    /// The kernel's memory pressure level: 0 normal, 1 warning, 2 critical.
+    public let pressureLevel: Int?
+    /// Memory pressure as Activity Monitor shows it, 0...100, higher is tighter.
+    ///
+    /// This is 100 minus `kern.memorystatus_level`, the kernel's own accounting of what it can still
+    /// hand out once compression and swap are in play. Unlike a used/total ratio it does not rise
+    /// just because a large model is resident, which is why the dot is judged on it.
+    public let pressurePercent: Int?
+
+    /// A memory reading. The pressure fields are optional because the kernel does not always report
+    /// them: a macOS VM does not.
+    public init(
+      ramTotal: UInt64, ramUsage: UInt64, ramAvailable: UInt64, swapTotal: UInt64,
+      swapUsage: UInt64, pressureLevel: Int? = nil, pressurePercent: Int? = nil
+    ) {
+      self.ramTotal = ramTotal
+      self.ramUsage = ramUsage
+      self.ramAvailable = ramAvailable
+      self.swapTotal = swapTotal
+      self.swapUsage = swapUsage
+      self.pressureLevel = pressureLevel
+      self.pressurePercent = pressurePercent
+    }
 
     /// Used memory as a fraction of the installed memory, 0...1.
     public var ramFraction: Double {
       ramTotal == 0 ? 0 : Double(ramUsage) / Double(ramTotal)
     }
 
+    /// Pressure as a fraction, 0...1, or nil when the kernel does not report it.
+    public var pressureFraction: Double? {
+      pressurePercent.map { Double($0) / 100 }
+    }
+
     /// Memory still available as a fraction of the installed memory, 0...1.
     ///
-    /// This, not [`ramFraction`], is the pressure figure: `ramUsage` counts reclaimable `inactive`
-    /// pages, so it reads 87–92% on a machine holding a resident local model while nothing is wrong.
+    /// The fallback figure when the kernel reports no pressure: `ramUsage` counts reclaimable
+    /// `inactive` pages, so it reads 87–92% on a machine holding a resident local model while
+    /// nothing is wrong.
     public var availableFraction: Double {
       ramTotal == 0 ? 0 : Double(ramAvailable) / Double(ramTotal)
     }

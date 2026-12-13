@@ -28,8 +28,8 @@ click. It shows the same numbers the terminal UI shows, from the same sampler, s
 - **History** — the last minute of CPU and GPU usage as a chart, with a gap where the machine stopped
   reporting (sleep, a closed lid) rather than a line across it
 - **Power** — CPU, GPU, ANE, DRAM, GPU RAM, their total, and the machine's total system power
-- **Memory** — used / total and its percentage, then what is still available and its percentage, then
-  swap
+- **Memory** — used / total and its percentage, then what is still available, then the kernel's memory
+  pressure, then swap
 - **Temperature** — CPU and GPU in °C, and each fan in rpm
 - **Processes** — the eight busiest, with CPU, power where the process reports it, and GPU usage
 
@@ -59,19 +59,24 @@ The dot is the whole point of the status item, so it is judged on **memory press
 
 | dot | means |
 | --- | --- |
-| 🟢 green | CPU at or below 75% **and** more than 10% of memory available |
-| 🟡 yellow | CPU above 40%, or 10% or less of memory available |
-| 🔴 red | CPU above 75%, or under 5% of memory available |
+| 🟢 green | CPU at or below 75% **and** memory pressure under 70% |
+| 🟡 yellow | CPU above 40%, or memory pressure at 70% or more |
+| 🔴 red | CPU above 75%, or memory pressure at 90% or more |
 
-"Available" is free + inactive + purgeable + speculative memory: what the kernel can still hand out. The
-number people usually mean by "memory used" (Activity Monitor's, and this app's `MEM` figure) includes
-reclaimable `inactive` pages, so it sits at 87–92% on this machine — a 35 GB local model is resident —
-while nothing is wrong. A dot keyed to that figure either fires constantly or flaps. This one reads
-15–16% available with the model loaded, which is clear of the yellow line by design.
+"Pressure" here is the kernel's own figure: `kern.memorystatus_level`, which Activity Monitor shows as
+100 minus it. It accounts for compression and swap, so it moves when memory actually tightens rather
+than when a large cache or model is resident. On this machine (64 GB, a ~35 GB local model loaded) it
+reads 14–18% as the normal operating point, a wide margin below the yellow line.
 
-The panel shows both, each on its own row — `Memory 39.2 / 64 GB 61%`, `Available 37.1 GB 58%` — because
-they do not divide the machine between them: `inactive` and `speculative` pages count in both. As the
-memory row's remainder, availability read as a contradiction against the used figure beside it.
+The other two figures explain why this one is used. "Available" is free + inactive + purgeable +
+speculative memory, and the number people usually mean by "memory used" (Activity Monitor's, and this
+app's `MEM` figure) counts reclaimable `inactive` pages, so it sits at 87–92% with the model loaded
+while nothing is wrong: a dot keyed to either one fires constantly or flaps. The panel shows all three,
+each on its own row — `Memory 39.2 / 64 GB 61%`, `Available 37.1 GB 58%`, `Pressure 18%` — because the
+first two do not divide the machine between them: `inactive` and `speculative` pages count in both.
+
+Where the kernel reports no pressure figure, as in a macOS VM, the dot falls back to available memory:
+red under 5%, yellow under 10%.
 
 ### Settings
 

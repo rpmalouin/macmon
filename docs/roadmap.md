@@ -80,9 +80,12 @@ can name one, with what upstream has already finished marked done.
       purgeable and speculative pages — because `ram_usage` counts reclaimable memory and so cannot
       tell pressure from a resident model. `libc_memory` reports it (`libc_ram` stays for its older
       callers), `macmon pipe` and the C ABI carry it, and the app's menu bar dot is judged on it:
-      under 5% available is heavy and under 10% moderate. Upstream's `pressure_level` and
-      `pressure_percent` travel in the same struct now, so the dot could judge the kernel's own
-      figure instead — a decision, not a defect.
+      under 5% available is heavy and under 10% moderate. Decided 2026-12-13: the dot is judged on the
+      kernel's own `pressure_percent` instead — yellow at 70%, red at 90%, measured at 14–18% at this
+      machine's normal operating point — with available memory as the fallback where the kernel reports
+      no pressure figure (a macOS VM). The panel shows a `Pressure` row, so the colour can be read off
+      the numbers beside it. `ram_available` stays in the JSON and the panel: it is the figure people
+      ask for, not the one the dot uses.
 - [x] **15. Open the system monitor from the panel.** A button in the panel's bottom row that brings
       Activity Monitor to the front (`NSWorkspace`, no child process), in the menu bar app only.
       Plan: [docs/plans/completed/20261213-open-system-monitor.md](plans/completed/20261213-open-system-monitor.md).

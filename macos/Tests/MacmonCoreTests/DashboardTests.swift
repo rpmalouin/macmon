@@ -70,6 +70,27 @@ final class DashboardTests: XCTestCase {
     XCTAssertEqual(Dashboard.memory(sample).rows[0].detail, "50%")
   }
 
+  func testThePressureRowCarriesTheFigureTheDotIsJudgedOn() {
+    let sample = Sample.fixture(
+      memory: .init(
+        ramTotal: 64, ramUsage: 36, ramAvailable: 35, swapTotal: 0, swapUsage: 0,
+        pressureLevel: 0, pressurePercent: 18))
+    let rows = Dashboard.memory(sample).rows
+
+    XCTAssertEqual(rows.map(\.id), ["memory-ram", "memory-available", "memory-pressure"])
+    XCTAssertEqual(rows[2].label, "Pressure")
+    XCTAssertEqual(rows[2].value, "18%")
+    XCTAssertEqual(rows[2].fraction, 0.18, "fuller is tighter: the bar grows with pressure")
+  }
+
+  func testThePressureRowIsLeftOutWhereTheKernelReportsNone() {
+    let sample = Sample.fixture(
+      memory: .init(ramTotal: 64, ramUsage: 36, ramAvailable: 35, swapTotal: 4, swapUsage: 1))
+
+    XCTAssertEqual(
+      Dashboard.memory(sample).rows.map(\.id), ["memory-ram", "memory-available", "memory-swap"])
+  }
+
   // MARK: - Rows and bars
 
   func testTierRowsFollowTheOverallRow() {

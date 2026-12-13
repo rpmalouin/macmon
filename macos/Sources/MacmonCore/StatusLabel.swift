@@ -19,26 +19,43 @@ public struct StatusLabel: Equatable {
     let cpu = (sample.cpuScaledRatio * 100).rounded()
     let memory = (sample.memory.ramFraction * 100).rounded()
     text = compact ? "\(Int(cpu))%" : "CPU \(Int(cpu))%  MEM \(Int(memory))%"
-    load = Self.load(cpuPercent: cpu, availablePercent: sample.memory.availableFraction * 100)
+    load = Self.load(
+      cpuPercent: cpu,
+      pressurePercent: sample.memory.pressurePercent,
+      availablePercent: sample.memory.availableFraction * 100)
   }
 
   /// Plain percentages, for tests and for a caller that already has them.
-  public init(cpuPercent: Double, availablePercent: Double) {
+  public init(cpuPercent: Double, pressurePercent: Int?, availablePercent: Double) {
     text = "CPU \(Int(cpuPercent.rounded()))%  MEM —"
-    load = Self.load(cpuPercent: cpuPercent, availablePercent: availablePercent)
+    load = Self.load(
+      cpuPercent: cpuPercent, pressurePercent: pressurePercent, availablePercent: availablePercent)
   }
 
-  /// Heavy above 75% CPU, or under 5% of memory still available; moderate above 40% CPU, or under
-  /// 10% available; clear otherwise.
+  /// Heavy above 75% CPU, or memory pressure at 90% or more; moderate above 40% CPU, or pressure at
+  /// 70% or more; clear otherwise.
   ///
-  /// Memory is judged by what the kernel can still hand out rather than by how much is in use.
-  /// `ram_usage` is Activity Monitor's "Memory Used", which counts reclaimable `inactive` pages: on a
-  /// machine keeping a ~35 GB local model resident it sits at 87–92% as the normal operating point,
-  /// so any threshold on it either fires constantly or flaps. Available memory does not: it reads
-  /// 15–16% on this machine with the model loaded, clear of the 10% line by design.
-  static func load(cpuPercent: Double, availablePercent: Double) -> Load {
-    if cpuPercent > 75 || availablePercent < 5 { return .heavy }
-    if cpuPercent >= 40 || availablePercent < 10 { return .moderate }
+  /// Memory is judged on the kernel's own pressure figure — `kern.memorystatus_level`, which Activity
+  /// Monitor shows as 100 minus it — rather than on how much is in use or still available. `ram_usage`
+  /// counts reclaimable `inactive` pages, so it sits at 87–92% on a machine keeping a ~35 GB local
+  /// model resident while nothing is wrong, and a threshold on it either fires constantly or flaps.
+  /// The kernel's figure accounts for compression and swap and moves only when memory actually
+  /// tightens: measured 14–18% at this machine's normal operating point with the model loaded.
+  ///
+  /// `pressurePercent` is nil where the kernel does not report it, as in a macOS VM: the dot then
+  /// falls back to available memory, heavy under 5% and moderate under 10%.
+  static func load(cpuPercent: Double, pressurePercent: Int?, availablePercent: Double) -> Load {
+    if cpuPercent > 75 { return .heavy }
+
+    if let pressure = pressurePercent {
+      if pressure >= 90 { return .heavy }
+      if pressure >= 70 { return .moderate }
+    } else {
+      if availablePercent < 5 { return .heavy }
+      if availablePercent < 10 { return .moderate }
+    }
+
+    if cpuPercent >= 40 { return .moderate }
     return .clear
   }
 }

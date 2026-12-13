@@ -159,6 +159,15 @@ public struct Dashboard: Equatable {
           detail: percent(memory.availableFraction),
           fraction: clamped(memory.availableFraction)))
     }
+    // The figure the dot is judged on, shown so the colour can be read off the panel: fuller is
+    // tighter, and the figures beside it are the ones that made the dot flap.
+    if let pressure = memory.pressureFraction {
+      rows.append(
+        DashboardRow(
+          id: "memory-pressure", label: "Pressure",
+          value: percent(pressure),
+          fraction: clamped(pressure)))
+    }
     if memory.swapTotal > 0 {
       rows.append(
         DashboardRow(
