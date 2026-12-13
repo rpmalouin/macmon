@@ -14,7 +14,7 @@ sampler: a status item and a panel, with no sudo, no privileged helper and no da
 [FORK.md](FORK.md) covers what diverges from upstream, why, and how the two are kept in step.
 
 <div align="center">
-  <img src="docs/app.png" alt="macmon in the menu bar, with the panel open" width="328">
+  <img src="docs/app.png" alt="the macmon panel: CPU and GPU, power rails, memory with the kernel's pressure, temperatures and the busiest processes" width="308">
 </div>
 
 ## 🖥️ The app
