@@ -14,7 +14,7 @@ sampler: a status item and a panel, with no sudo, no privileged helper and no da
 [FORK.md](FORK.md) covers what diverges from upstream, why, and how the two are kept in step.
 
 <div align="center">
-  <img src="docs/app.png" alt="the macmon panel: CPU and GPU, power rails, memory with the kernel's pressure, temperatures and the busiest processes" width="326">
+  <img src="docs/app.png" alt="the macmon panel: CPU and GPU, power rails, memory with the kernel's pressure, temperatures and the busiest processes" width="356">
 </div>
 
 ## 🖥️ The app
@@ -34,7 +34,8 @@ click. It shows the same numbers the terminal UI shows, from the same sampler, s
 - **Processes** — the eight busiest, with CPU, power where the process reports it, and GPU usage
 
 A right click opens the settings, `Quit macmon` among them. The panel states the SoC, its core layout and
-its total power draw at the top, and the drawing follows the system appearance.
+its total power draw at the top, and the drawing follows the system appearance. Its bottom row opens
+Activity Monitor and the CLI's terminal UI in Terminal, next to `Quit`.
 
 ### Install
 
@@ -112,6 +113,10 @@ The command line is upstream's, unchanged. Run `macmon` for the terminal UI, and
 flags. Upstream's readme documents what the TUI grew upstream and is here too: the filter queries
 (`/`, `dir:`, `port:`, `app:` and the rest), `Space` to pause the list, and `serve --processes` for
 per-process Prometheus series.
+
+<div align="center">
+  <img src="docs/cli.png" alt="the macmon terminal UI: power, memory and temperature boxes over a process table" width="485">
+</div>
 
 ```sh
 macmon                 # the interactive terminal UI; press ? in it for the keys

@@ -83,7 +83,7 @@ struct DashboardView: View {
       }
 
       Divider()
-      HStack {
+      HStack(spacing: 4) {
         Button("Activity Monitor") { model.openSystemMonitor() }
           .font(.system(size: 10))
         Button("macmon cli") { model.openCLI() }
@@ -97,7 +97,7 @@ struct DashboardView: View {
       }
     }
     .padding(12)
-    .frame(width: 300, alignment: .leading)
+    .frame(width: 330, alignment: .leading)
   }
 
   /// The bundle's version, as `Macmon 0.1.0`.
