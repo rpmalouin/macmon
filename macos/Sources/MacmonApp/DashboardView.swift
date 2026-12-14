@@ -24,6 +24,28 @@ final class PanelModel {
       _, _ in
     }
   }
+
+  /// Open the terminal UI in Terminal.
+  ///
+  /// Terminal runs a `.command` script, so the app writes one to the temporary directory and opens
+  /// it with Terminal: no Apple Events permission, and no shell string to quote. Terminal resolves
+  /// the bundle by identifier first, the path as the fallback, as for the system monitor.
+  func openCLI() {
+    let terminal =
+      NSWorkspace.shared.urlForApplication(withBundleIdentifier: Terminal.bundleIdentifier)
+      ?? URL(fileURLWithPath: Terminal.fallbackPath)
+    let script = FileManager.default.temporaryDirectory.appending(path: "macmon-cli.command")
+    do {
+      try Terminal.script.write(to: script, atomically: true, encoding: .utf8)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o755], ofItemAtPath: script.path)
+    } catch {
+      return
+    }
+    NSWorkspace.shared.open([script], withApplicationAt: terminal, configuration: .init()) {
+      _, _ in
+    }
+  }
 }
 
 /// The panel behind the status item.
@@ -63,6 +85,8 @@ struct DashboardView: View {
       Divider()
       HStack {
         Button("Activity Monitor") { model.openSystemMonitor() }
+          .font(.system(size: 10))
+        Button("macmon cli") { model.openCLI() }
           .font(.system(size: 10))
         Button("Quit") { NSApplication.shared.terminate(nil) }
           .font(.system(size: 10))

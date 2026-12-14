@@ -65,6 +65,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     if ProcessInfo.processInfo.environment["MACMON_APP_DEBUG_MONITOR"] != nil {
       panel.openSystemMonitor()
     }
+
+    // MACMON_APP_DEBUG_CLI=1 opens the panel's CLI button without a click, to check that Terminal
+    // starts the TUI without eyes on the menu bar.
+    if ProcessInfo.processInfo.environment["MACMON_APP_DEBUG_CLI"] != nil {
+      panel.openCLI()
+    }
   }
 
   func applicationWillTerminate(_ notification: Notification) {
